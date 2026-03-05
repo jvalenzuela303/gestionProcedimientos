@@ -1,0 +1,718 @@
+# =============================================================================
+# Plataforma Bariátrica - Docker Compose Principal
+# SLA objetivo: 99.9% (~8.7h downtime/año máximo)
+# RTO: < 15 minutos | RPO: < 1 hora
+# Ubuntu 22.04 LTS | Docker Engine 26+
+# =============================================================================
+# INSTRUCCIONES DE USO:
+#   Desarrollo:  docker compose up -d
+#   Producción:  docker compose -f docker-compose.yml up -d
+#   Con init:    docker compose --profile init up ollama-init
+# =============================================================================
+
+name: bariatric-platform
+
+# -----------------------------------------------------------------------------
+# REDES: segmentación por tier para cumplir principio de mínimo privilegio
+# Cada subred está documentada en /docs/network-topology.md
+# -----------------------------------------------------------------------------
+networks:
+  frontend_net:
+    # Tier público: nginx <-> spring-app
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.1.0/24
+
+  backend_net:
+    # Tier aplicación: spring-app <-> redis, pgbouncer, ollama
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.2.0/24
+
+  db_net:
+    # Tier datos: pgbouncer <-> postgres-primary/replica
+    # internal=true: ningún contenedor puede salir a Internet desde esta red
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.21.3.0/24
+
+  sentinel_net:
+    # Tier Redis HA: quórum entre sentinels
+    # internal=true: aislamiento total del tráfico de elección de master
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.21.4.0/24
+
+  monitoring_net:
+    # Tier observabilidad: prometheus, grafana, exporters
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.5.0/24
+
+# -----------------------------------------------------------------------------
+# VOLÚMENES: bind-mounts a /opt/bariatric/data/* para backup operacional fácil
+# Los bind-mounts permiten acceso directo al filesystem del host para scripts
+# de backup sin necesidad de 'docker cp' ni acceso al daemon Docker
+# -----------------------------------------------------------------------------
+volumes:
+  postgres_primary_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/data/postgres-primary
+
+  postgres_replica_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/data/postgres-replica
+
+  postgres_wal_archive:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/data/wal-archive
+
+  redis_master_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/data/redis-master
+
+  redis_replica_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/data/redis-replica
+
+  ollama_models:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/data/ollama
+
+  nginx_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/logs/nginx
+
+  app_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/bariatric/logs/app
+
+services:
+
+  # ===========================================================================
+  # NGINX - Reverse Proxy / Load Balancer / TLS Termination
+  # Único punto de entrada desde Internet. TLS 1.3 exclusivo.
+  # ===========================================================================
+  nginx:
+    image: nginx:1.27.3-alpine
+    container_name: bariatric-nginx
+    restart: unless-stopped
+
+    # Límites de recursos: nginx es liviano pero crítico para disponibilidad
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          cpus: "0.25"
+          memory: 64M
+
+    ports:
+      # Solo estos dos puertos expuestos al host. Todo lo demás es interno.
+      - "80:80"
+      - "443:443"
+
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro,z
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro,z
+      # Certificados TLS: en producción usar Let's Encrypt montado aquí
+      - ./ssl/certs:/etc/nginx/ssl:ro,z
+      - nginx_logs:/var/log/nginx
+
+    networks:
+      - frontend_net
+
+    depends_on:
+      bariatric-api:
+        condition: service_healthy
+
+    healthcheck:
+      # Verifica que nginx responde en el puerto 80 (redirigirá a 443)
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:80/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # Usuario no-root ya incluido en la imagen nginx:alpine oficial
+    # Los logs se escriben a stdout/stderr para captura por Docker logging driver
+
+  # ===========================================================================
+  # SPRING BOOT API - Backend Principal
+  # Build multi-stage desde ../backend/Dockerfile
+  # ===========================================================================
+  bariatric-api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      # Target 'production' del multi-stage build: imagen mínima sin herramientas de build
+      target: production
+      args:
+        - APP_VERSION=${APP_VERSION:-1.0.0}
+
+    image: bariatric-api:${APP_VERSION:-latest}
+    container_name: bariatric-api
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          # JVM con -Xmx512m necesita headroom para metaspace y threads
+          cpus: "2.0"
+          memory: 768M
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+    environment:
+      # Spring Boot
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:?SPRING_PROFILES_ACTIVE es obligatorio}
+      SERVER_PORT: 8080
+
+      # Base de datos: via PgBouncer (connection pooling)
+      # :? falla el arranque si la variable no está definida — fallo rápido preferido
+      SPRING_DATASOURCE_URL: jdbc:postgresql://pgbouncer:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_APP_USER:?POSTGRES_APP_USER es obligatorio}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD es obligatorio}
+
+      # HikariCP: pool ajustado a las 20 conexiones reales que PgBouncer permite
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: 15
+      SPRING_DATASOURCE_HIKARI_MINIMUM_IDLE: 5
+      SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT: 30000
+      SPRING_DATASOURCE_HIKARI_IDLE_TIMEOUT: 600000
+      SPRING_DATASOURCE_HIKARI_MAX_LIFETIME: 1800000
+
+      # Redis via Sentinel para HA automático de Redis
+      SPRING_DATA_REDIS_SENTINEL_MASTER: mymaster
+      SPRING_DATA_REDIS_SENTINEL_NODES: redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD es obligatorio}
+
+      # JWT
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET es obligatorio}
+      JWT_EXPIRATION_MS: ${JWT_EXPIRATION_MS:-900000}
+      JWT_REFRESH_EXPIRATION_MS: ${JWT_REFRESH_EXPIRATION_MS:-604800000}
+
+      # Ollama AI
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3}
+
+      # JVM tuning para contenedor
+      JAVA_OPTS: >-
+        -Xms256m
+        -Xmx512m
+        -XX:+UseContainerSupport
+        -XX:MaxRAMPercentage=70.0
+        -XX:+UseG1GC
+        -XX:+HeapDumpOnOutOfMemoryError
+        -XX:HeapDumpPath=/tmp/heapdump.hprof
+        -Djava.security.egd=file:/dev/./urandom
+
+      # Actuator: expuesto solo en puerto de management, acceso restringido en nginx
+      MANAGEMENT_SERVER_PORT: 8081
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,info,metrics,prometheus
+      MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: when_authorized
+
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+    volumes:
+      - app_logs:/app/logs
+      # Directorio temporal para heap dumps — tmpfs sería ideal pero se pierde al reiniciar
+      - /tmp/bariatric-dumps:/tmp
+
+    networks:
+      - frontend_net
+      - backend_net
+
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+      redis-sentinel-1:
+        condition: service_healthy
+      redis-sentinel-2:
+        condition: service_healthy
+      redis-sentinel-3:
+        condition: service_healthy
+
+    healthcheck:
+      # Verifica el endpoint de health de Spring Boot Actuator
+      # start_period largo porque JVM + Spring context tarda 30-60s en arrancar
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8081/actuator/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+    # Seguridad: usuario no-root definido en Dockerfile multi-stage
+    # read_only: true requiere tmpfs mounts explícitos (ver override.yml para dev)
+
+  # ===========================================================================
+  # POSTGRESQL PRIMARY - Base de datos principal
+  # Streaming replication master. Acepta escrituras y lecturas.
+  # ===========================================================================
+  postgres-primary:
+    image: postgres:16.6-alpine
+    container_name: bariatric-postgres-primary
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          # PostgreSQL shared_buffers=256MB + conexiones activas
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:?POSTGRES_ADMIN_USER es obligatorio}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD es obligatorio}
+      # Variables para el script de init que crea usuario de app y replicador
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?POSTGRES_APP_USER es obligatorio}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD es obligatorio}
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:?POSTGRES_REPLICATION_USER es obligatorio}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?POSTGRES_REPLICATION_PASSWORD es obligatorio}
+      # Directorio de datos PostgreSQL
+      PGDATA: /var/lib/postgresql/data/pgdata
+
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+      - postgres_wal_archive:/var/lib/postgresql/wal-archive
+      # Configuración personalizada montada como archivo — postgresql.conf por defecto incluye conf.d
+      - ./postgres/conf/postgresql-primary.conf:/etc/postgresql/postgresql.conf:ro,z
+      - ./postgres/conf/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro,z
+      # Scripts de inicialización: se ejecutan SOLO en el primer arranque (directorio vacío)
+      - ./postgres/init-scripts/01-init-db.sh:/docker-entrypoint-initdb.d/01-init-db.sh:ro,z
+
+    command: >
+      postgres
+      -c config_file=/etc/postgresql/postgresql.conf
+      -c hba_file=/etc/postgresql/pg_hba.conf
+
+    networks:
+      - db_net
+
+    healthcheck:
+      # pg_isready verifica que PostgreSQL acepta conexiones
+      # -U usa el admin user para la verificación
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-postgres} -d ${POSTGRES_DB:-bariatric_db}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # PostgreSQL init + creación de BD puede tardar hasta 30s en primer arranque
+      start_period: 30s
+
+  # ===========================================================================
+  # POSTGRESQL REPLICA - Hot Standby para HA
+  # Streaming replication desde primary. Lee-only. Failover automático con script.
+  # ===========================================================================
+  postgres-replica:
+    image: postgres:16.6-alpine
+    container_name: bariatric-postgres-replica
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 512M
+
+    environment:
+      # La réplica necesita las credenciales del primary para pg_basebackup
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:?POSTGRES_ADMIN_USER es obligatorio}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD es obligatorio}
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:?POSTGRES_REPLICATION_USER es obligatorio}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?POSTGRES_REPLICATION_PASSWORD es obligatorio}
+      PGDATA: /var/lib/postgresql/data/pgdata
+      # Dirección del primary para pg_basebackup y primary_conninfo
+      POSTGRES_PRIMARY_HOST: postgres-primary
+      POSTGRES_PRIMARY_PORT: 5432
+
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./postgres/conf/postgresql-replica.conf:/etc/postgresql/postgresql-replica.conf:ro,z
+      - ./postgres/conf/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro,z
+      # Entrypoint personalizado que maneja la inicialización de la réplica
+      - ./postgres/init-scripts/02-replica-entrypoint.sh:/docker-entrypoint-replica.sh:ro,z
+
+    # Entrypoint personalizado: espera primary, ejecuta pg_basebackup si es necesario
+    entrypoint: ["/bin/sh", "/docker-entrypoint-replica.sh"]
+
+    networks:
+      - db_net
+
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+
+    healthcheck:
+      # Verifica hot standby: pg_isready + comprueba que está en modo standby
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-postgres} && psql -U ${POSTGRES_ADMIN_USER:-postgres} -c 'SELECT pg_is_in_recovery()' | grep -q t"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # pg_basebackup puede tardar varios minutos en BDs grandes
+      start_period: 120s
+
+  # ===========================================================================
+  # PGBOUNCER - Connection Pooler
+  # Transaction mode: 200 conexiones app → 20 conexiones reales a PostgreSQL
+  # Previene agotamiento de conexiones bajo carga pico clínica
+  # ===========================================================================
+  pgbouncer:
+    image: bitnami/pgbouncer:1.23.1
+    container_name: bariatric-pgbouncer
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+        reservations:
+          cpus: "0.1"
+          memory: 32M
+
+    environment:
+      # PgBouncer conecta al primary de PostgreSQL
+      POSTGRESQL_HOST: postgres-primary
+      POSTGRESQL_PORT: 5432
+      POSTGRESQL_DATABASE: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      POSTGRESQL_USERNAME: ${POSTGRES_APP_USER:?POSTGRES_APP_USER es obligatorio}
+      POSTGRESQL_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD es obligatorio}
+      PGBOUNCER_DATABASE: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      # Transaction mode: mejor throughput, incompatible con prepared statements
+      # Si la app usa prepared statements, cambiar a session mode
+      PGBOUNCER_POOL_MODE: transaction
+      PGBOUNCER_MAX_CLIENT_CONN: 200
+      PGBOUNCER_DEFAULT_POOL_SIZE: 20
+      PGBOUNCER_MIN_POOL_SIZE: 5
+      PGBOUNCER_RESERVE_POOL_SIZE: 5
+      PGBOUNCER_RESERVE_POOL_TIMEOUT: 5
+      # Tiempo de vida de una conexión del pool al backend
+      PGBOUNCER_MAX_DB_CONNECTIONS: 25
+      PGBOUNCER_IDLE_TRANSACTION_TIMEOUT: 60
+      PGBOUNCER_SERVER_IDLE_TIMEOUT: 600
+      PGBOUNCER_LOG_CONNECTIONS: yes
+      PGBOUNCER_LOG_DISCONNECTIONS: yes
+      PGBOUNCER_STATS_PERIOD: 60
+
+    networks:
+      - backend_net
+      - db_net
+
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+
+    healthcheck:
+      # PgBouncer expone el puerto 5432 — verifica conexión TCP básica
+      test: ["CMD-SHELL", "pg_isready -h localhost -p 5432 -U ${POSTGRES_APP_USER:-bariatric_app}"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ===========================================================================
+  # REDIS MASTER - Cache principal y gestión de sesiones
+  # Con persistencia AOF + RDB para durabilidad
+  # ===========================================================================
+  redis-master:
+    image: redis:7.4.2-alpine
+    container_name: bariatric-redis-master
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          # maxmemory=512mb en config + headroom para proceso
+          cpus: "1.0"
+          memory: 768M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+    command: redis-server /etc/redis/redis-master.conf --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD es obligatorio}
+
+    volumes:
+      - redis_master_data:/data
+      - ./redis/conf/redis-master.conf:/etc/redis/redis-master.conf:ro,z
+
+    networks:
+      - backend_net
+      - sentinel_net
+
+    healthcheck:
+      # AUTH en el ping para Redis con contraseña
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ===========================================================================
+  # REDIS REPLICA - Hot standby para Redis
+  # Replica en tiempo real del master. Sentinel promueve si master cae.
+  # ===========================================================================
+  redis-replica:
+    image: redis:7.4.2-alpine
+    container_name: bariatric-redis-replica
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+        reservations:
+          cpus: "0.1"
+          memory: 256M
+
+    command: redis-server /etc/redis/redis-replica.conf --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD es obligatorio} --masterauth ${REDIS_PASSWORD:?REDIS_PASSWORD es obligatorio}
+
+    volumes:
+      - redis_replica_data:/data
+      - ./redis/conf/redis-replica.conf:/etc/redis/redis-replica.conf:ro,z
+
+    networks:
+      - backend_net
+      - sentinel_net
+
+    depends_on:
+      redis-master:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ===========================================================================
+  # REDIS SENTINEL 1, 2, 3 - Quórum de alta disponibilidad
+  # Tres sentinels: quórum=2. Detectan caída del master y promueven réplica.
+  # El cliente Spring Boot se conecta a los sentinels, no al master directamente.
+  # ===========================================================================
+  redis-sentinel-1:
+    image: redis:7.4.2-alpine
+    container_name: bariatric-redis-sentinel-1
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+        reservations:
+          cpus: "0.05"
+          memory: 16M
+
+    command: >
+      sh -c "redis-sentinel /etc/redis/sentinel.conf
+             --sentinel announce-ip redis-sentinel-1
+             --sentinel announce-port 26379"
+
+    volumes:
+      - ./redis/conf/sentinel.conf:/etc/redis/sentinel.conf:ro,z
+
+    networks:
+      - backend_net
+      - sentinel_net
+
+    depends_on:
+      redis-master:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  redis-sentinel-2:
+    image: redis:7.4.2-alpine
+    container_name: bariatric-redis-sentinel-2
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+        reservations:
+          cpus: "0.05"
+          memory: 16M
+
+    command: >
+      sh -c "redis-sentinel /etc/redis/sentinel.conf
+             --sentinel announce-ip redis-sentinel-2
+             --sentinel announce-port 26379"
+
+    volumes:
+      - ./redis/conf/sentinel.conf:/etc/redis/sentinel.conf:ro,z
+
+    networks:
+      - backend_net
+      - sentinel_net
+
+    depends_on:
+      redis-master:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  redis-sentinel-3:
+    image: redis:7.4.2-alpine
+    container_name: bariatric-redis-sentinel-3
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+        reservations:
+          cpus: "0.05"
+          memory: 16M
+
+    command: >
+      sh -c "redis-sentinel /etc/redis/sentinel.conf
+             --sentinel announce-ip redis-sentinel-3
+             --sentinel announce-port 26379"
+
+    volumes:
+      - ./redis/conf/sentinel.conf:/etc/redis/sentinel.conf:ro,z
+
+    networks:
+      - backend_net
+      - sentinel_net
+
+    depends_on:
+      redis-master:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ===========================================================================
+  # OLLAMA - Motor de IA local para evaluaciones clínicas
+  # Modelos almacenados en volumen persistente para no re-descargar en restart
+  # SLA propio: p50 < 3s para inferencia (puede degradar sin afectar SLA principal)
+  # ===========================================================================
+  ollama:
+    image: ollama/ollama:0.6.2
+    container_name: bariatric-ollama
+    restart: unless-stopped
+
+    deploy:
+      resources:
+        limits:
+          # Sin GPU: CPU intensivo. Limitar para no saturar el host.
+          cpus: "4.0"
+          memory: 8G
+        reservations:
+          cpus: "1.0"
+          memory: 4G
+
+    environment:
+      OLLAMA_HOST: 0.0.0.0
+      OLLAMA_MODELS: /root/.ollama/models
+      # Número de threads para inferencia CPU
+      OLLAMA_NUM_THREAD: ${OLLAMA_NUM_THREAD:-4}
+
+    volumes:
+      - ollama_models:/root/.ollama
+
+    networks:
+      - backend_net
+
+    healthcheck:
+      # Verifica que la API de Ollama responde
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # Ollama tarda en cargar el modelo en memoria al iniciar
+      start_period: 120s
+
+  # ===========================================================================
+  # OLLAMA INIT - Descarga del modelo en primer arranque
+  # profile: init — ejecutar SOLO una vez: docker compose --profile init up ollama-init
+  # No es un servicio persistente, es un job de inicialización
+  # ===========================================================================
+  ollama-init:
+    image: ollama/ollama:0.6.2
+    container_name: bariatric-ollama-init
+    profiles:
+      - init
+
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+
+    entrypoint: >
+      sh -c "
+        echo 'Esperando a que Ollama esté listo...';
+        until wget -q --spider http://ollama:11434/api/tags; do
+          sleep 5;
+        done;
+        echo 'Descargando modelo ${OLLAMA_MODEL:-llama3}...';
+        ollama pull ${OLLAMA_MODEL:-llama3};
+        echo 'Modelo descargado exitosamente.';
+      "
+
+    networks:
+      - backend_net
+
+    depends_on:
+      ollama:
+        condition: service_healthy

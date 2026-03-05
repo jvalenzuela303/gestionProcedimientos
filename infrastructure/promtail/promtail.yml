@@ -1,0 +1,290 @@
+# =============================================================================
+# PROMTAIL — Agente de Recolección de Logs
+# Plataforma Bariátrica — Docker Socket Discovery
+# Versión: Promtail 3.4.1
+# =============================================================================
+# Promtail descubre contenedores Docker automáticamente via Docker socket.
+# Para cada contenedor aplica pipelines de parseo específicos:
+#   - bariatric-api: JSON estructurado con traceId, tenantId, level
+#   - nginx: Combined log format → labels
+#   - postgres: Líneas de error
+#   - redis: Líneas de advertencia/error
+# Labels persistentes para búsqueda en Grafana/Loki
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0              # Deshabilitar gRPC — no necesario en single-node
+  log_level: warn
+
+# =============================================================================
+# POSICIONES — Persistir posición de lectura para no re-leer logs tras restart
+# =============================================================================
+positions:
+  filename: /tmp/positions.yaml
+  # Sincronizar posiciones a disco cada 10 segundos
+  sync_period: 10s
+  # Ignorar streams inactivos > 24h para limpiar el archivo de posiciones
+  ignore_invalid_yaml: false
+
+# =============================================================================
+# CLIENTES — Destino de los logs (Loki)
+# =============================================================================
+clients:
+  - url: 'http://loki:3100/loki/api/v1/push'
+    # Timeout de conexión a Loki
+    timeout: 10s
+    # Reintentos si Loki no está disponible
+    backoff_config:
+      min_period: 100ms
+      max_period: 10s
+      max_retries: 10
+    # Batch de logs para eficiencia de red
+    batchwait: 1s                  # Esperar 1s para acumular logs antes de enviar
+    batchsize: 1048576             # Máximo 1MB por batch
+
+    # Labels externos que se añaden a TODOS los streams
+    external_labels:
+      environment: '${ENVIRONMENT:-production}'
+      host: '${HOSTNAME:-bariatrica-host}'
+
+# =============================================================================
+# SCRAPE CONFIGS — Descubrimiento y parseo de logs
+# =============================================================================
+scrape_configs:
+
+  # ---------------------------------------------------------------------------
+  # 1. DOCKER SOCKET DISCOVERY — Descubrimiento automático de contenedores
+  # Promtail lee /var/run/docker.sock para descubrir contenedores en ejecución
+  # ---------------------------------------------------------------------------
+  - job_name: 'docker-containers'
+    docker_sd_configs:
+      - host: 'unix:///var/run/docker.sock'
+        refresh_interval: 30s      # Re-descubrir contenedores cada 30s
+        filters:
+          # Solo contenedores del proyecto bariatrica (prefijo del compose project)
+          - name: label
+            values: ['com.docker.compose.project=bariatrica']
+
+    # -------------------------------------------------------------------------
+    # RELABELING — Transformar labels de Docker a labels de Loki
+    # Los labels de Docker son meta-labels con prefijo __meta_docker_*
+    # -------------------------------------------------------------------------
+    relabel_configs:
+      # Nombre del contenedor → label "container_name"
+      - source_labels: ['__meta_docker_container_name']
+        regex: '/?(.*)'            # Eliminar el "/" inicial del nombre
+        target_label: 'container_name'
+
+      # Nombre del servicio en docker-compose → label "compose_service"
+      - source_labels: ['__meta_docker_container_label_com_docker_compose_service']
+        target_label: 'compose_service'
+
+      # Proyecto docker-compose → label "compose_project"
+      - source_labels: ['__meta_docker_container_label_com_docker_compose_project']
+        target_label: 'compose_project'
+
+      # ID corto del contenedor para correlación
+      - source_labels: ['__meta_docker_container_id']
+        regex: '(.{12}).*'         # Primeros 12 caracteres del container ID
+        target_label: 'container_id'
+
+      # Imagen Docker → label para identificar versión
+      - source_labels: ['__meta_docker_container_image_name']
+        target_label: 'image'
+
+      # Job label basado en el servicio de compose
+      - source_labels: ['__meta_docker_container_label_com_docker_compose_service']
+        target_label: 'job'
+
+      # Log source = stdout o stderr
+      - source_labels: ['__meta_docker_container_log_stream']
+        target_label: 'logstream'
+
+      # Usar el path de log del contenedor como __path__
+      - source_labels: ['__meta_docker_container_id']
+        target_label: '__path__'
+        replacement: '/var/lib/docker/containers/$1*/$1*-json.log'
+
+    # -------------------------------------------------------------------------
+    # PIPELINE STAGES — Parseo y enriquecimiento de logs por servicio
+    # -------------------------------------------------------------------------
+    pipeline_stages:
+
+      # =======================================================================
+      # ETAPA DOCKER: Desempaquetar el formato JSON de Docker logging driver
+      # Docker envuelve cada línea de log en: {"log":"...\n","stream":"stdout","time":"..."}
+      # =======================================================================
+      - docker: {}
+
+      # =======================================================================
+      # MATCH BARIATRIC-API — Spring Boot JSON structured logging
+      # Spring Boot con Logback en formato JSON produce:
+      # {"timestamp":"...","level":"INFO","logger":"...","message":"...","traceId":"...","tenantId":"..."}
+      # =======================================================================
+      - match:
+          selector: '{compose_service="bariatric-api"}'
+          stages:
+            # Parsear el log como JSON (Spring Boot logback-spring.xml con JsonEncoder)
+            - json:
+                expressions:
+                  level: level
+                  logger: logger_name
+                  message: message
+                  trace_id: traceId
+                  tenant_id: tenantId
+                  thread: thread_name
+                  timestamp: '@timestamp'
+                  stack_trace: stack_trace
+
+            # Promover campos extraídos a labels de Loki (baja cardinalidad únicamente)
+            - labels:
+                level: ''          # INFO, WARN, ERROR, DEBUG
+                tenant_id: ''      # ID del tenant para multi-tenancy
+
+            # NO hacer label de trace_id — alta cardinalidad, usar como campo
+            # Extraer como metadata (searcheable pero no label)
+            - structured_metadata:
+                trace_id: ''
+                thread: ''
+
+            # Ajustar el timestamp del log al del evento real (no al de Docker)
+            - timestamp:
+                source: timestamp
+                format: 'RFC3339Nano'
+                fallback_formats:
+                  - '2006-01-02T15:04:05.999Z07:00'
+                  - UnixMs
+
+            # Formatear el mensaje de salida para Loki
+            - output:
+                source: message
+
+            # Si hay stack_trace, añadirlo al mensaje
+            - template:
+                source: message
+                template: >-
+                  {{ .message }}
+                  {{ if .stack_trace }}
+                  STACK: {{ .stack_trace }}
+                  {{ end }}
+
+      # =======================================================================
+      # MATCH NGINX — Access log en combined format
+      # Formato: $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
+      # =======================================================================
+      - match:
+          selector: '{compose_service="nginx"}'
+          stages:
+            # Parsear línea de access log de nginx
+            - regex:
+                expression: >-
+                  ^(?P<remote_addr>[\w\.]+) - (?P<remote_user>\S+) \[(?P<time_local>[^\]]+)\] "(?P<method>\S+) (?P<request_path>[^ "]+)[^"]*" (?P<status>\d{3}) (?P<bytes_sent>\d+) "(?P<referer>[^"]*)" "(?P<user_agent>[^"]*)"
+
+            # Promover campos útiles a labels
+            - labels:
+                status: ''         # HTTP status code (200, 404, 500...)
+                method: ''         # GET, POST, PUT, DELETE
+
+            # Estructurar metadata
+            - structured_metadata:
+                remote_addr: ''
+                request_path: ''
+                bytes_sent: ''
+
+            # Parsear timestamp de nginx
+            - timestamp:
+                source: time_local
+                format: '02/Jan/2006:15:04:05 -0700'
+
+            # Filtrar health checks de logs de nginx para reducir ruido
+            - drop:
+                expression: '.*GET /health.*'
+                drop_counter_reason: 'health-check-noise'
+
+      # =======================================================================
+      # MATCH POSTGRESQL — Error logs
+      # PostgreSQL emite logs en formato: YYYY-MM-DD HH:MM:SS.mmm UTC [pid] LEVEL: mensaje
+      # =======================================================================
+      - match:
+          selector: '{compose_service=~"postgres.*"}'
+          stages:
+            # Parsear nivel de log de PostgreSQL
+            - regex:
+                expression: >-
+                  ^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \w+) \[(?P<pid>\d+)\] (?P<level>\w+):\s+(?P<message>.*)
+
+            - labels:
+                level: ''
+
+            - structured_metadata:
+                pid: ''
+
+            - timestamp:
+                source: timestamp
+                format: '2006-01-02 15:04:05.000 MST'
+
+            # Solo retener logs de WARNING en adelante de PostgreSQL para reducir volumen
+            # Los INFO de autovacuum generan mucho ruido
+            - drop:
+                expression: '.*LOG:.*'    # Filtrar líneas de nivel LOG (muy verbosas)
+                drop_counter_reason: 'postgres-log-noise'
+
+      # =======================================================================
+      # MATCH REDIS — Logs del servidor
+      # Redis formato: PID:role TIMESTAMP level message
+      # =======================================================================
+      - match:
+          selector: '{compose_service=~"redis.*"}'
+          stages:
+            - regex:
+                expression: >-
+                  ^(?P<pid>\d+):(?P<role>[A-Z]) (?P<timestamp>\d{2} \w+ \d{4} \d{2}:\d{2}:\d{2}\.\d+) (?P<level>[#*.-]) (?P<message>.*)
+
+            # Mapear el símbolo de nivel Redis a un nivel textual
+            - template:
+                source: level
+                template: >-
+                  {{ if eq .level "#" }}WARNING{{ else if eq .level "*" }}NOTICE{{ else if eq .level "-" }}VERBOSE{{ else }}INFO{{ end }}
+
+            - labels:
+                level: ''
+
+      # =======================================================================
+      # MATCH OLLAMA — Logs del servidor de inferencia
+      # =======================================================================
+      - match:
+          selector: '{compose_service="ollama"}'
+          stages:
+            - json:
+                expressions:
+                  level: level
+                  message: msg
+                  model: model
+                  duration_ms: duration_ms
+
+            - labels:
+                level: ''
+
+            - structured_metadata:
+                model: ''
+
+      # =======================================================================
+      # ETAPA GLOBAL — Aplicada a TODOS los streams
+      # Añadir label de severidad normalizado para alertas desde Loki
+      # =======================================================================
+      - match:
+          selector: '{job!=""}'
+          stages:
+            # Detectar errores críticos en cualquier servicio para alertar desde Loki
+            - metrics:
+                log_errors_total:
+                  type: Counter
+                  description: 'Total de lineas de log con nivel ERROR o CRITICAL'
+                  source: level
+                  config:
+                    match_all: false
+                    count_entry_bytes: false
+                    action: inc
+                  selector:
+                    level:
+                      match_string_not_in: ['INFO', 'DEBUG', 'NOTICE', 'WARNING', 'VERBOSE']

@@ -1,0 +1,369 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://bariatric-platform/schemas/dropout-risk/v1",
+  "title": "Dropout Risk Prediction Schema — Bariatric Platform",
+  "description": "JSON Schema for the dropout risk prediction request and response between the Java backend and Ollama. All patient data must be anonymized before use.",
+  "version": "1.0.0",
+
+  "definitions": {
+
+    "AnonymizationMetadata": {
+      "type": "object",
+      "description": "Metadata confirming that patient data has been properly anonymized before sending to Ollama.",
+      "required": ["anonymization_verified", "patient_token", "anonymized_fields"],
+      "properties": {
+        "anonymization_verified": {
+          "type": "boolean",
+          "description": "MUST be true. Only set by PatientContextAnonymizer after completing the anonymization pipeline.",
+          "enum": [true]
+        },
+        "patient_token": {
+          "type": "string",
+          "description": "Internal session token replacing the real patient identifier.",
+          "pattern": "^PACIENTE_[A-Z0-9]{8}$",
+          "examples": ["PACIENTE_A3F7B2C1"]
+        },
+        "session_token": {
+          "type": "string",
+          "description": "Unique UUID for this evaluation session, used for audit trail correlation.",
+          "format": "uuid"
+        },
+        "anonymized_fields": {
+          "type": "array",
+          "description": "List of field names that were anonymized. Only field names are logged, never values.",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "anonymization_timestamp_utc": {
+          "type": "string",
+          "format": "date-time",
+          "description": "UTC timestamp when anonymization was completed."
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "AdherenceMetricsInput": {
+      "type": "object",
+      "description": "Anonymized patient adherence metrics sent to Ollama for dropout risk prediction.",
+      "required": [
+        "score_numerico_calculado",
+        "nivel_riesgo_preliminar",
+        "dias_sin_control",
+        "porcentaje_cumplimiento",
+        "patron_inasistencia",
+        "tendencia_peso",
+        "dias_sin_abrir_app",
+        "estado_psicologico",
+        "distancia_centro",
+        "soporte_social",
+        "mes_postoperatorio"
+      ],
+      "properties": {
+        "score_numerico_calculado": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Deterministic risk score calculated by the Java scoring engine."
+        },
+        "nivel_riesgo_preliminar": {
+          "type": "string",
+          "enum": ["BAJO", "MEDIO", "ALTO", "CRITICO"],
+          "description": "Risk level assigned by deterministic rules. AI must be coherent with this."
+        },
+        "factores_contribuyentes": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of factors that contributed positively to the risk score."
+        },
+        "dias_sin_control": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Days elapsed since the last medical check-up."
+        },
+        "porcentaje_cumplimiento": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percentage of completed check-ups over scheduled ones."
+        },
+        "hitos_postop_completados": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of postoperative milestones completed."
+        },
+        "hitos_postop_totales": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total postoperative milestones scheduled."
+        },
+        "patron_inasistencia": {
+          "type": "string",
+          "enum": ["NINGUNO", "OCASIONAL", "FRECUENTE", "SISTEMATICO"],
+          "description": "Detected absence pattern over time."
+        },
+        "tendencia_peso": {
+          "type": "string",
+          "enum": ["PERDIDA_ACTIVA", "MESETA", "REBOTE_LEVE", "REBOTE_MODERADO", "REBOTE_SEVERO"],
+          "description": "Current weight evolution trend."
+        },
+        "velocidad_perdida_peso_kg_mes": {
+          "type": "number",
+          "description": "Weight loss speed in kg per month in the last available period. Negative values indicate weight gain."
+        },
+        "dias_sin_abrir_app": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Days without any activity in the mobile application."
+        },
+        "estado_psicologico": {
+          "type": "string",
+          "enum": ["ESTABLE", "LEVE_ALTERACION", "MODERADA_ALTERACION", "SEVERA_ALTERACION", "NO_EVALUADO"],
+          "description": "Psychological status from last psychological evaluation."
+        },
+        "distancia_centro": {
+          "type": "string",
+          "enum": ["MENOS_10KM", "10_30KM", "30_60KM", "60_100KM", "MAS_100KM"],
+          "description": "Anonymized distance range from patient home to clinical center."
+        },
+        "soporte_social": {
+          "type": "string",
+          "enum": ["ALTO", "MODERADO", "BAJO", "SIN_RED"],
+          "description": "Social support network assessment."
+        },
+        "mes_postoperatorio": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Current postoperative month."
+        },
+        "tipo_cirugia": {
+          "type": "string",
+          "enum": ["MANGA", "BYPASS", "BANDA", "OTRO"],
+          "description": "Type of bariatric surgery performed."
+        },
+        "comorbilidades_activas": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of active comorbidities (anonymized, no PII).",
+          "examples": [["DM2", "HTA", "apnea_sueno"]]
+        },
+        "evento_vital_reciente": {
+          "type": "boolean",
+          "description": "Whether the patient reported a major life event recently."
+        },
+        "notas_coordinador": {
+          "type": "string",
+          "description": "Free-text notes from the coordinator, fully anonymized.",
+          "maxLength": 500
+        }
+      },
+      "additionalProperties": false
+    },
+
+    "DropoutRiskResponse": {
+      "type": "object",
+      "description": "Ollama response for dropout risk prediction. Must be valid JSON parseable by the Java backend.",
+      "required": [
+        "riesgo_abandono",
+        "score_final",
+        "confidence_score",
+        "factores_principales",
+        "estrategia_retencion",
+        "requiere_intervencion_humana",
+        "tipo_intervencion_sugerida",
+        "urgencia_intervencion"
+      ],
+      "properties": {
+        "riesgo_abandono": {
+          "type": "string",
+          "enum": ["BAJO", "MEDIO", "ALTO", "CRITICO"],
+          "description": "AI-assessed dropout risk level. Must be coherent with score_numerico_calculado received."
+        },
+        "score_final": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Final risk score as interpreted by AI. Should not deviate more than 10 points from the deterministic score without justification."
+        },
+        "confidence_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "AI confidence in this evaluation. Values below 0.6 trigger automatic human escalation."
+        },
+        "factores_principales": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["factor", "descripcion", "peso_relativo", "es_atenuable"],
+            "properties": {
+              "factor": { "type": "string" },
+              "descripcion": { "type": "string" },
+              "peso_relativo": { "type": "string", "enum": ["ALTO", "MEDIO", "BAJO"] },
+              "es_atenuable": { "type": "boolean" }
+            }
+          }
+        },
+        "contexto_interpretativo": {
+          "type": "string",
+          "description": "Clinical narrative explaining the risk profile with contextual nuances."
+        },
+        "estrategia_retencion": {
+          "type": "object",
+          "required": ["nivel", "justificacion", "acciones_inmediatas", "acciones_corto_plazo", "mensaje_motivacional"],
+          "properties": {
+            "nivel": { "type": "string", "enum": ["BAJO", "MEDIO", "ALTO", "CRITICO"] },
+            "justificacion": { "type": "string" },
+            "acciones_inmediatas": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["accion", "responsable", "plazo"],
+                "properties": {
+                  "accion": { "type": "string" },
+                  "responsable": {
+                    "type": "string",
+                    "enum": ["coordinador", "psicologo", "medico", "sistema_automatico"]
+                  },
+                  "plazo": {
+                    "type": "string",
+                    "enum": ["24h", "48h", "72h", "1_semana", "2_semanas"]
+                  }
+                }
+              }
+            },
+            "acciones_corto_plazo": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["accion", "responsable", "plazo"],
+                "properties": {
+                  "accion": { "type": "string" },
+                  "responsable": {
+                    "type": "string",
+                    "enum": ["coordinador", "psicologo", "medico", "sistema_automatico"]
+                  },
+                  "plazo": {
+                    "type": "string",
+                    "enum": ["1_mes", "2_meses", "3_meses"]
+                  }
+                }
+              }
+            },
+            "mensaje_motivacional": {
+              "type": "string",
+              "description": "Empathetic message for the patient. No clinical data, no scores, no percentages.",
+              "maxLength": 400
+            }
+          }
+        },
+        "requiere_intervencion_humana": {
+          "type": "boolean",
+          "description": "True when the case requires human clinical team intervention."
+        },
+        "tipo_intervencion_sugerida": {
+          "type": "string",
+          "enum": ["coordinador", "psicologo", "medico", "llamada_rutina"],
+          "description": "Type of human intervention suggested."
+        },
+        "urgencia_intervencion": {
+          "type": "string",
+          "enum": ["RUTINA", "PRIORITARIA", "URGENTE", "INMEDIATA"],
+          "description": "Urgency level for the intervention."
+        },
+        "alertas_adicionales": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Additional alerts identified by the AI that were not in the deterministic factors."
+        },
+        "limitaciones_analisis": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Known limitations of this analysis (missing fields, low confidence, data inconsistencies)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+
+  "type": "object",
+  "title": "Dropout Risk Ollama Request",
+  "description": "Complete request envelope sent from Java backend to Ollama for dropout risk prediction.",
+  "required": ["model", "stream", "system", "prompt", "options", "metadata"],
+  "properties": {
+    "model": {
+      "type": "string",
+      "description": "Ollama model identifier.",
+      "enum": ["llama3:8b-instruct", "llama3:70b-instruct"],
+      "default": "llama3:8b-instruct"
+    },
+    "stream": {
+      "type": "boolean",
+      "description": "MUST be false for clinical use. Streaming is not supported in this pipeline.",
+      "enum": [false]
+    },
+    "system": {
+      "type": "string",
+      "description": "Full system prompt loaded from ai/prompts/fase3/03_prediccion_abandono.md"
+    },
+    "prompt": {
+      "type": "string",
+      "description": "Anonymized patient adherence metrics serialized as JSON string."
+    },
+    "options": {
+      "type": "object",
+      "required": ["temperature", "top_p", "num_predict"],
+      "properties": {
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.2,
+          "description": "MUST be <= 0.2 for clinical decisions. Recommended: 0.1"
+        },
+        "top_p": {
+          "type": "number",
+          "minimum": 0.8,
+          "maximum": 1.0,
+          "default": 0.9
+        },
+        "num_predict": {
+          "type": "integer",
+          "minimum": 512,
+          "maximum": 2048,
+          "default": 1024
+        },
+        "repeat_penalty": {
+          "type": "number",
+          "default": 1.1
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["session_token", "evaluation_type", "timestamp_utc", "anonymization_verified"],
+      "properties": {
+        "session_token": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "evaluation_type": {
+          "type": "string",
+          "enum": ["DROPOUT_RISK", "CANDIDACY", "FOLLOWUP", "CLINICAL_SUMMARY", "GAMIFICATION_GOALS"]
+        },
+        "timestamp_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "anonymization_verified": {
+          "type": "boolean",
+          "enum": [true],
+          "description": "MUST be true. Set only after PatientContextAnonymizer pipeline completes."
+        },
+        "anonymization_metadata": {
+          "$ref": "#/definitions/AnonymizationMetadata"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,218 @@
+# =============================================================================
+# ALERTAS BACKEND — Spring Boot / Bariatric API
+# Plataforma Bariátrica — SLA 99.9% (máx 8.7h downtime/año)
+# =============================================================================
+# Notación PromQL:
+#   rate()    → tasa por segundo en ventana de tiempo
+#   irate()   → tasa instantánea (última muestra)
+#   increase() → incremento total en ventana
+#   histogram_quantile() → percentil de histograma
+
+groups:
+  - name: bariatric_backend_availability
+    interval: 15s              # Evaluación cada 15s — detección rápida para SLA
+    rules:
+
+      # -----------------------------------------------------------------------
+      # BACKEND COMPLETAMENTE CAÍDO
+      # Severity: CRITICAL — activa PagerDuty inmediatamente
+      # For: 1m — evitar falsos positivos por reinicios planificados
+      # -----------------------------------------------------------------------
+      - alert: BackendApiDown
+        expr: up{job="bariatric-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/backend-down'
+        annotations:
+          summary: 'API de bariatrica CAIDA'
+          description: >
+            La instancia {{ $labels.instance }} del servicio bariatric-api
+            no responde al scrape de Prometheus desde hace mas de 1 minuto.
+            Verificar: docker compose ps bariatric-api
+            Logs: docker compose logs --tail=100 bariatric-api
+
+      # -----------------------------------------------------------------------
+      # TASA DE ERRORES HTTP 5xx ALTA
+      # Severity: WARNING — alertar equipo pero no despertar on-call
+      # Umbral 5% de requests como errores de servidor
+      # -----------------------------------------------------------------------
+      - alert: HighErrorRate
+        expr: >
+          (
+            sum(rate(http_server_requests_seconds_count{job="bariatric-api", status=~"5.."}[5m]))
+            /
+            sum(rate(http_server_requests_seconds_count{job="bariatric-api"}[5m]))
+          ) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/high-error-rate'
+        annotations:
+          summary: 'Tasa de errores 5xx alta en API bariatrica'
+          description: >
+            La tasa de errores HTTP 5xx es {{ $value | humanizePercentage }}
+            en los ultimos 5 minutos (umbral: 5%).
+            Revisar logs de Spring Boot para stack traces.
+
+      # -----------------------------------------------------------------------
+      # LATENCIA p99 ALTA — WARNING
+      # SLA target: p99 < 300ms
+      # Alerta a 300ms sostenida 5min — tiempo para diagnosticar antes de breach
+      # -----------------------------------------------------------------------
+      - alert: HighApiLatencyP99
+        expr: >
+          histogram_quantile(
+            0.99,
+            sum(rate(http_server_requests_seconds_bucket{job="bariatric-api"}[5m])) by (le, uri)
+          ) > 0.3
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+          sla_impact: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/high-latency'
+        annotations:
+          summary: 'Latencia p99 superando SLA de 300ms'
+          description: >
+            El percentil 99 de latencia en {{ $labels.uri }} es
+            {{ $value | humanizeDuration }} (SLA maximo: 300ms).
+            Revisar: conexiones DB, pool HikariCP, GC pauses.
+
+      # -----------------------------------------------------------------------
+      # LATENCIA p99 CRÍTICA
+      # > 500ms sostenida 5min — breach activo del SLA
+      # -----------------------------------------------------------------------
+      - alert: HighApiLatencyP99Critical
+        expr: >
+          histogram_quantile(
+            0.99,
+            sum(rate(http_server_requests_seconds_bucket{job="bariatric-api"}[5m])) by (le, uri)
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: critical
+          team: backend
+          sla_impact: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/high-latency'
+        annotations:
+          summary: 'BREACH SLA — Latencia p99 critica en API bariatrica'
+          description: >
+            BREACH ACTIVO DE SLA. El percentil 99 de latencia en {{ $labels.uri }}
+            es {{ $value | humanizeDuration }} (maximo permitido: 500ms critico).
+            Accion inmediata requerida. Considerar escalar instancias o activar
+            modo degradado.
+
+  # ---------------------------------------------------------------------------
+  - name: bariatric_backend_jvm
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # HEAP JVM ALTA — riesgo de OutOfMemoryError
+      # > 85% heap usado durante 5 minutos — GC bajo presion, OOM inminente
+      # -----------------------------------------------------------------------
+      - alert: JvmHeapHigh
+        expr: >
+          (
+            jvm_memory_used_bytes{job="bariatric-api", area="heap"}
+            /
+            jvm_memory_max_bytes{job="bariatric-api", area="heap"}
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/jvm-heap'
+        annotations:
+          summary: 'Heap JVM alto en bariatric-api (>85%)'
+          description: >
+            La instancia {{ $labels.instance }} tiene {{ $value | humanizePercentage }}
+            del heap JVM ocupado. Si alcanza 100% se producira OutOfMemoryError y
+            el contenedor se reiniciara. Revisar memory leaks o incrementar Xmx.
+
+      # -----------------------------------------------------------------------
+      # POOL DE CONEXIONES HIKARICP EXHAUSTO
+      # Conexiones pendientes > 5 implica que requests HTTP estan bloqueadas
+      # esperando conexion a DB — latencia explotara en segundos
+      # -----------------------------------------------------------------------
+      - alert: HikariCPPoolExhausted
+        expr: >
+          hikaricp_connections_pending{job="bariatric-api"} > 5
+        for: 2m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/hikari-pool'
+        annotations:
+          summary: 'Pool HikariCP con {{ $value }} conexiones en espera'
+          description: >
+            Hay {{ $value }} requests de la API esperando una conexion DB
+            del pool HikariCP. Esto causara degradacion de latencia.
+            Revisar: consultas lentas en PostgreSQL, tamano del pool
+            (spring.datasource.hikari.maximum-pool-size), o escalar instancias.
+
+      # -----------------------------------------------------------------------
+      # THREADS JVM BLOQUEADOS
+      # Indica deadlocks o contension en synchronized blocks
+      # -----------------------------------------------------------------------
+      - alert: JvmThreadsBlocked
+        expr: >
+          jvm_threads_states_threads{job="bariatric-api", state="blocked"} > 10
+        for: 3m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: 'Threads JVM bloqueados en bariatric-api'
+          description: >
+            {{ $value }} threads en estado BLOCKED en {{ $labels.instance }}.
+            Posible deadlock o contension de lock. Obtener thread dump:
+            docker exec bariatric-api kill -3 1
+
+  # ---------------------------------------------------------------------------
+  - name: bariatric_ai_evaluation
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # EVALUACION IA LENTA
+      # SLA target: AI p50 < 3s, threshold alerta en 5s
+      # WARNING solo — el sistema funciona sin IA (degradacion graceful)
+      # -----------------------------------------------------------------------
+      - alert: SlowAiEvaluation
+        expr: >
+          histogram_quantile(
+            0.50,
+            sum(rate(bariatric_ai_evaluation_duration_seconds_bucket[10m])) by (le)
+          ) > 5
+        for: 10m
+        labels:
+          severity: warning
+          team: ai
+          runbook: 'https://wiki.bariatrica.local/runbooks/ollama-slow'
+        annotations:
+          summary: 'Evaluacion IA lenta — p50 supera 5 segundos'
+          description: >
+            La mediana de evaluaciones IA (p50) es {{ $value | humanizeDuration }}.
+            SLA objetivo: < 3s. Si persiste, considerar reiniciar Ollama o
+            verificar carga de GPU/CPU. El sistema continua operando sin IA
+            (degradacion graceful activa).
+
+      # -----------------------------------------------------------------------
+      # ERRORES EN EVALUACIONES IA
+      # -----------------------------------------------------------------------
+      - alert: AiEvaluationErrors
+        expr: >
+          rate(bariatric_ai_evaluation_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: ai
+        annotations:
+          summary: 'Tasa de errores en evaluaciones IA elevada'
+          description: >
+            Tasa de errores en evaluaciones Ollama: {{ $value | humanize }} err/s.
+            Revisar logs de Ollama y estado del modelo Llama3.

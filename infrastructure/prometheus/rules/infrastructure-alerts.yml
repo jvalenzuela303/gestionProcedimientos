@@ -1,0 +1,297 @@
+# =============================================================================
+# ALERTAS INFRAESTRUCTURA — Host Linux y Servicios de Soporte
+# Plataforma Bariátrica — Ubuntu 22.04 LTS
+# =============================================================================
+# Monitorea el host físico/VM donde corre todo el stack Docker.
+# Crítico: el disco para imágenes médicas (futuro) y datos de PostgreSQL
+# no puede llenarse bajo ninguna circunstancia.
+
+groups:
+  - name: disk_usage
+    interval: 60s              # Disco cambia más lento — evaluación menos frecuente
+    rules:
+
+      # -----------------------------------------------------------------------
+      # DISCO BAJO — WARNING
+      # < 20% disponible en cualquier filesystem montado
+      # Excluye: tmpfs, devtmpfs, overlay (capas Docker — se monitorean por volumen)
+      # -----------------------------------------------------------------------
+      - alert: DiskUsageHigh
+        expr: >
+          (
+            node_filesystem_avail_bytes{
+              job="node-exporter",
+              fstype!~"tmpfs|devtmpfs|overlay|aufs",
+              mountpoint!~"/sys.*|/proc.*|/dev.*"
+            }
+            /
+            node_filesystem_size_bytes{
+              job="node-exporter",
+              fstype!~"tmpfs|devtmpfs|overlay|aufs",
+              mountpoint!~"/sys.*|/proc.*|/dev.*"
+            }
+          ) < 0.20
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+          runbook: 'https://wiki.bariatrica.local/runbooks/disk-usage'
+        annotations:
+          summary: 'Disco bajo en {{ $labels.mountpoint }} — {{ $value | humanizePercentage }} libre'
+          description: >
+            El filesystem {{ $labels.mountpoint }} ({{ $labels.device }}) tiene
+            solo {{ $value | humanizePercentage }} de espacio libre.
+            Acciones: revisar logs grandes, limpiar imagenes Docker no usadas,
+            revisar backups antiguos en /opt/bariatrica/data/.
+
+      # -----------------------------------------------------------------------
+      # DISCO CRÍTICO — espacio muy bajo
+      # < 10% disponible — riesgo de corrupcion de datos en PostgreSQL
+      # Si el disco se llena durante un WAL write, PostgreSQL se detiene
+      # -----------------------------------------------------------------------
+      - alert: DiskUsageCritical
+        expr: >
+          (
+            node_filesystem_avail_bytes{
+              job="node-exporter",
+              fstype!~"tmpfs|devtmpfs|overlay|aufs",
+              mountpoint!~"/sys.*|/proc.*|/dev.*"
+            }
+            /
+            node_filesystem_size_bytes{
+              job="node-exporter",
+              fstype!~"tmpfs|devtmpfs|overlay|aufs",
+              mountpoint!~"/sys.*|/proc.*|/dev.*"
+            }
+          ) < 0.10
+        for: 2m
+        labels:
+          severity: critical
+          team: ops
+          page: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/disk-critical'
+        annotations:
+          summary: 'CRITICO — Disco casi lleno en {{ $labels.mountpoint }} ({{ $value | humanizePercentage }} libre)'
+          description: >
+            EMERGENCIA: El filesystem {{ $labels.mountpoint }} tiene solo
+            {{ $value | humanizePercentage }} libre. Si PostgreSQL no puede
+            escribir WAL, se detendra y la base de datos puede corromperse.
+            ACCION INMEDIATA: liberar espacio o expandir volumen.
+            Comandos de emergencia:
+            docker system prune -f (limpiar imagenes/contenedores no usados)
+            find /opt/bariatrica/data/backups -mtime +7 -delete (limpiar backups viejos)
+
+      # -----------------------------------------------------------------------
+      # INODES BAJOS — puede ocurrir independientemente del espacio en bytes
+      # -----------------------------------------------------------------------
+      - alert: DiskInodesLow
+        expr: >
+          (
+            node_filesystem_files_free{job="node-exporter", fstype!~"tmpfs|devtmpfs"}
+            /
+            node_filesystem_files{job="node-exporter", fstype!~"tmpfs|devtmpfs"}
+          ) < 0.10
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+        annotations:
+          summary: 'Inodes bajos en {{ $labels.mountpoint }}'
+          description: >
+            Solo {{ $value | humanizePercentage }} de inodes libres en
+            {{ $labels.mountpoint }}. Los inodes se agotan con muchos archivos
+            pequenos (logs, temp files). Revisar: find /var/log -type f | wc -l
+
+  # ---------------------------------------------------------------------------
+  - name: cpu_usage
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # CPU ALTA SOSTENIDA
+      # > 85% de CPU en 5 minutos — posible thrashing o carga anomala
+      # En host de produccion dedicado, >85% indica saturacion
+      # -----------------------------------------------------------------------
+      - alert: HighCpuUsage
+        expr: >
+          (
+            100 - (
+              avg by (instance) (
+                rate(node_cpu_seconds_total{job="node-exporter", mode="idle"}[5m])
+              ) * 100
+            )
+          ) > 85
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+          runbook: 'https://wiki.bariatrica.local/runbooks/high-cpu'
+        annotations:
+          summary: 'CPU alta en host bariatrica ({{ $value | humanize }}%)'
+          description: >
+            El host esta usando {{ $value | humanize }}% de CPU (umbral: 85%).
+            Revisar que contenedor esta consumiendo CPU:
+            docker stats --no-stream --format "table {{.Container}}\t{{.CPUPerc}}"
+            Si es Ollama (normal durante inferencia), puede ser esperado.
+
+      # -----------------------------------------------------------------------
+      # CPU CRÍTICA
+      # -----------------------------------------------------------------------
+      - alert: HighCpuUsageCritical
+        expr: >
+          (
+            100 - (
+              avg by (instance) (
+                rate(node_cpu_seconds_total{job="node-exporter", mode="idle"}[5m])
+              ) * 100
+            )
+          ) > 95
+        for: 3m
+        labels:
+          severity: critical
+          team: ops
+          page: 'true'
+        annotations:
+          summary: 'CRITICO — CPU al 95%+ en host bariatrica'
+          description: >
+            CPU en {{ $value | humanize }}%. El sistema esta al limite.
+            Los requests HTTP pueden estar timeouting. Verificar si hay
+            un proceso descontrolado o ataque.
+
+      # -----------------------------------------------------------------------
+      # LOAD AVERAGE ALTO — considera cores del host
+      # Load > numCPUs * 2 indica saturacion de scheduler
+      # -----------------------------------------------------------------------
+      - alert: HighLoadAverage
+        expr: >
+          node_load5{job="node-exporter"} > (count by (instance) (node_cpu_seconds_total{mode="idle"}) * 2)
+        for: 10m
+        labels:
+          severity: warning
+          team: ops
+        annotations:
+          summary: 'Load average alto en host bariatrica'
+          description: >
+            Load average (5m) es {{ $value }} en un sistema con
+            {{ count by (instance) (node_cpu_seconds_total{mode="idle"}) }} CPUs.
+            Load alto puede indicar I/O wait o CPU starvation de contenedores.
+
+  # ---------------------------------------------------------------------------
+  - name: memory_usage
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # MEMORIA DEL HOST ALTA
+      # > 90% — Linux comenzara a usar swap, degradacion severa para PostgreSQL
+      # PostgreSQL con swap = consultas extremadamente lentas
+      # -----------------------------------------------------------------------
+      - alert: HighMemoryUsage
+        expr: >
+          (
+            1 - (
+              (node_memory_MemFree_bytes{job="node-exporter"} + node_memory_Cached_bytes{job="node-exporter"} + node_memory_Buffers_bytes{job="node-exporter"})
+              /
+              node_memory_MemTotal_bytes{job="node-exporter"}
+            )
+          ) > 0.90
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+          runbook: 'https://wiki.bariatrica.local/runbooks/high-memory'
+        annotations:
+          summary: 'Memoria del host alta ({{ $value | humanizePercentage }} usada)'
+          description: >
+            El host esta usando {{ $value | humanizePercentage }} de su memoria RAM.
+            Si Linux empieza a usar swap, PostgreSQL y Redis se degradaran
+            drasticamente. Verificar que los mem_limits de los contenedores
+            esten configurados correctamente en docker-compose.yml.
+
+      # -----------------------------------------------------------------------
+      # SWAP ACTIVO — rendimiento degradado
+      # -----------------------------------------------------------------------
+      - alert: SwapUsageHigh
+        expr: >
+          (
+            node_memory_SwapTotal_bytes{job="node-exporter"} - node_memory_SwapFree_bytes{job="node-exporter"}
+          ) / node_memory_SwapTotal_bytes{job="node-exporter"} > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+        annotations:
+          summary: 'Uso de swap alto (>50%) — rendimiento degradado'
+          description: >
+            El sistema esta usando {{ $value | humanizePercentage }} de swap.
+            PostgreSQL y Redis tienen rendimiento drasticamente reducido con swap.
+            URGENTE: liberar memoria o incrementar RAM del host.
+
+  # ---------------------------------------------------------------------------
+  - name: ollama_monitoring
+    interval: 60s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # OLLAMA CAÍDO — WARNING (NO CRITICAL)
+      # El sistema opera en modo degradado sin IA — degradacion graceful
+      # La evaluacion manual de riesgo sigue disponible sin Ollama
+      # -----------------------------------------------------------------------
+      - alert: OllamaDown
+        expr: up{job="ollama"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          team: ai
+          degradation: 'graceful'
+          runbook: 'https://wiki.bariatrica.local/runbooks/ollama-restart'
+        annotations:
+          summary: 'Ollama AI no disponible — modo degradado activo'
+          description: >
+            El servicio Ollama (Llama3) no responde. El sistema continua
+            operando con funcionalidad completa EXCEPTO evaluaciones automaticas
+            de riesgo de abandono. Las evaluaciones manuales siguen disponibles.
+            Verificar: docker compose ps ollama
+            Reiniciar: docker compose restart ollama
+            Ollama requiere ~2GB RAM y puede tardar 60s en cargar el modelo.
+
+      # -----------------------------------------------------------------------
+      # OLLAMA LENTO AL CARGAR MODELO
+      # -----------------------------------------------------------------------
+      - alert: OllamaModelLoadSlow
+        expr: >
+          ollama_model_load_duration_seconds > 120
+        for: 5m
+        labels:
+          severity: warning
+          team: ai
+        annotations:
+          summary: 'Ollama tardando mas de 2 minutos en cargar modelo'
+          description: >
+            El modelo Llama3 esta tardando {{ $value | humanizeDuration }} en cargarse.
+            En hardware con GPU esto deberia ser < 30s, en CPU < 120s.
+            Verificar recursos disponibles para el contenedor de Ollama.
+
+  # ---------------------------------------------------------------------------
+  - name: network_monitoring
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # ERRORES DE RED ALTOS
+      # -----------------------------------------------------------------------
+      - alert: NetworkErrorsHigh
+        expr: >
+          rate(node_network_receive_errs_total{job="node-exporter", device!~"lo|docker.*|br-.*|veth.*"}[5m]) > 10
+          or
+          rate(node_network_transmit_errs_total{job="node-exporter", device!~"lo|docker.*|br-.*|veth.*"}[5m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+          team: ops
+        annotations:
+          summary: 'Errores de red en interfaz {{ $labels.device }}'
+          description: >
+            Errores de red detectados en {{ $labels.device }}:
+            RX errors: {{ with query "rate(node_network_receive_errs_total{device=\"" }}{{ end }}
+            Puede indicar problemas de hardware de red o configuracion MTU incorrecta.

@@ -1,0 +1,184 @@
+{
+  "_descripcion": "Ejemplo completo de evaluación de candidatura Fase 1. Paciente con IMC 42.3, comorbilidades calificantes, estudios completos. Decisión final: APTO.",
+  "_fecha_ejemplo": "2026-02-20",
+  "_pipeline": "PatientContextAnonymizer → AiAuditService.recordPreInference → OllamaService → ClinicalAiService.parseCandidacyResponse → HybridDecisionEngine.applyDeterministicOverrides",
+
+  "input_anonimizado": {
+    "_nota": "Todos los valores son anonimizados. El token paciente fue generado por PatientContextAnonymizer a partir del UUID real.",
+    "token_paciente": "PACIENTE_A3F2C891",
+    "imc_actual": 42.3,
+    "peso_kg": 118.0,
+    "talla_cm": 167.0,
+    "edad_anios": 45,
+    "sexo": "FEMENINO",
+    "comorbilidades_activas": [
+      "HYPERTENSION",
+      "DIABETES_MELLITUS_TYPE2"
+    ],
+    "primera_consulta_offset": "HACE_4_MESES",
+    "intentos_previos_baja_peso": 3,
+    "estudios_completados": [
+      "LABORATORIO_BASICO",
+      "ECG",
+      "EVALUACION_PSICOLOGICA",
+      "EVALUACION_NUTRICIONAL",
+      "EVALUACION_ANESTESICA",
+      "ECOCARDIOGRAMA"
+    ],
+    "distancia_centro": "10_30KM",
+    "nivel_adherencia_observado": "ALTA",
+    "notas_clinicas_relevantes": "Evolución favorable en controles nutricionales. Sin síntomas digestivos activos. Control glucémico mejorado con medicación.",
+    "anonymization_verified": true
+  },
+
+  "request_ollama": {
+    "model": "llama3:8b-instruct",
+    "stream": false,
+    "system": "[SYSTEM PROMPT COMPLETO DE /ai/prompts/fase1/01_candidatura_evaluacion.md]",
+    "prompt": "{\"token_paciente\":\"PACIENTE_A3F2C891\",\"imc_actual\":42.3,\"peso_kg\":118.0,\"talla_cm\":167.0,\"edad_anios\":45,\"sexo\":\"FEMENINO\",\"comorbilidades_activas\":[\"HYPERTENSION\",\"DIABETES_MELLITUS_TYPE2\"],\"primera_consulta_offset\":\"HACE_4_MESES\",\"intentos_previos_baja_peso\":3,\"estudios_completados\":[\"LABORATORIO_BASICO\",\"ECG\",\"EVALUACION_PSICOLOGICA\",\"EVALUACION_NUTRICIONAL\",\"EVALUACION_ANESTESICA\",\"ECOCARDIOGRAMA\"],\"distancia_centro\":\"10_30KM\",\"nivel_adherencia_observado\":\"ALTA\",\"notas_clinicas_relevantes\":\"Evolución favorable en controles nutricionales. Sin síntomas digestivos activos.\",\"anonymization_verified\":true}",
+    "options": {
+      "temperature": 0.1,
+      "top_p": 0.9,
+      "num_predict": 1024,
+      "repeat_penalty": 1.1
+    },
+    "metadata": {
+      "session_token": "550e8400-e29b-41d4-a716-446655440000",
+      "evaluation_type": "SURGICAL_CANDIDACY",
+      "timestamp_utc": "2026-02-20T14:30:00Z",
+      "anonymization_verified": true,
+      "patient_token": "PACIENTE_A3F2C891",
+      "tenant_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "doctor_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      "prompt_hash": "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+    }
+  },
+
+  "respuesta_ollama_cruda": {
+    "_nota": "Este es el texto crudo que devuelve Ollama. ClinicalAiService.extractJson() procesa el posible bloque markdown.",
+    "raw_text": "{\"estado_candidatura\":\"APTO\",\"confidence_score\":0.91,\"requires_human_review\":true,\"criterio_principal\":\"IMC 42.3 supera el umbral IFSO 2022 de 40.0 para candidatura absoluta sin requerimiento de comorbilidades adicionales\",\"comorbilidades_calificantes\":[\"HYPERTENSION\",\"DIABETES_MELLITUS_TYPE2\"],\"estudios_faltantes_obligatorios\":[],\"estudios_faltantes_recomendados\":[],\"recomendaciones_clinicas\":[\"El paciente cumple criterios IFSO 2022 para candidatura quirúrgica bariátrica.\",\"La presencia de DM2 e HTA con evaluación cardiológica completada refuerza la seguridad del procedimiento.\",\"Se recomienda programar consulta con cirujano para selección de técnica quirúrgica.\",\"Considerar manejo perioperatorio de glucemia dado el diagnóstico de DM2.\"],\"factores_riesgo_quirurgico\":[{\"factor\":\"Diabetes Mellitus Tipo 2\",\"severidad\":\"MODERADO\",\"descripcion\":\"Requiere manejo perioperatorio de glucemia y ajuste de medicación antidiabética en coordinación con endocrinología.\"},{\"factor\":\"Hipertensión arterial\",\"severidad\":\"LEVE\",\"descripcion\":\"Requiere control tensional preoperatorio y ajuste de antihipertensivos antes de la intervención.\"}],\"resumen_justificacion\":\"El paciente presenta IMC de 42.3 kg/m², superando el umbral IFSO 2022 de 40.0 para candidatura absoluta. Las comorbilidades de DM2 e HTA refuerzan la indicación quirúrgica. El panel de estudios preoperatorios obligatorios está completo, incluyendo evaluación cardiológica adecuada para el perfil cardiovascular. El nivel de adherencia alto y la trayectoria favorable en controles nutricionales son predictores positivos de resultados postoperatorios. Se recomienda avanzar a la etapa de selección quirúrgica bajo supervisión médica.\"}",
+    "processing_time_ms": 4823,
+    "model_version": "llama3:8b-instruct-q4_K_M"
+  },
+
+  "respuesta_ollama_parseada": {
+    "estado_candidatura": "APTO",
+    "confidence_score": 0.91,
+    "requires_human_review": true,
+    "criterio_principal": "IMC 42.3 supera el umbral IFSO 2022 de 40.0 para candidatura absoluta sin requerimiento de comorbilidades adicionales",
+    "comorbilidades_calificantes": [
+      "HYPERTENSION",
+      "DIABETES_MELLITUS_TYPE2"
+    ],
+    "estudios_faltantes_obligatorios": [],
+    "estudios_faltantes_recomendados": [],
+    "recomendaciones_clinicas": [
+      "El paciente cumple criterios IFSO 2022 para candidatura quirúrgica bariátrica.",
+      "La presencia de DM2 e HTA con evaluación cardiológica completada refuerza la seguridad del procedimiento.",
+      "Se recomienda programar consulta con cirujano para selección de técnica quirúrgica.",
+      "Considerar manejo perioperatorio de glucemia dado el diagnóstico de DM2."
+    ],
+    "factores_riesgo_quirurgico": [
+      {
+        "factor": "Diabetes Mellitus Tipo 2",
+        "severidad": "MODERADO",
+        "descripcion": "Requiere manejo perioperatorio de glucemia y ajuste de medicación antidiabética en coordinación con endocrinología."
+      },
+      {
+        "factor": "Hipertensión arterial",
+        "severidad": "LEVE",
+        "descripcion": "Requiere control tensional preoperatorio y ajuste de antihipertensivos antes de la intervención."
+      }
+    ],
+    "resumen_justificacion": "El paciente presenta IMC de 42.3 kg/m², superando el umbral IFSO 2022 de 40.0 para candidatura absoluta. Las comorbilidades de DM2 e HTA refuerzan la indicación quirúrgica. El panel de estudios preoperatorios obligatorios está completo, incluyendo evaluación cardiológica adecuada para el perfil cardiovascular. El nivel de adherencia alto y la trayectoria favorable en controles nutricionales son predictores positivos de resultados postoperatorios. Se recomienda avanzar a la etapa de selección quirúrgica bajo supervisión médica."
+  },
+
+  "decision_hibrida_final": {
+    "_nota": "Este es el resultado final después de que HybridDecisionEngine aplica las reglas determinísticas sobre la respuesta de IA.",
+    "estado_candidatura_final": "APTO",
+    "fuente_decision": "HIBRIDA_IA_CONFIRMADA",
+    "confidence_score_final": 0.91,
+    "requires_human_review": true,
+    "deterministic_overrides": [],
+    "_explicacion_overrides": "No se aplicaron overrides en este caso. La IA y las reglas determinísticas coinciden en APTO.",
+    "criterio_principal_final": "IMC 42.3 supera el umbral IFSO 2022 de 40.0 para candidatura absoluta sin requerimiento de comorbilidades adicionales",
+    "recomendacion_accion": "Avanzar a etapa de selección quirúrgica. El médico debe revisar y confirmar antes de comunicar al paciente.",
+    "timestamp_decision": "2026-02-20T14:30:04.823Z",
+    "model_version": "llama3:8b-instruct-q4_K_M",
+    "session_token": "550e8400-e29b-41d4-a716-446655440000"
+  },
+
+  "reglas_aplicadas": [
+    {
+      "rule_id": "RULE_BMI_001",
+      "description": "IMC >= 40.0 → elegible sin comorbilidades requeridas",
+      "triggered": true,
+      "result": "APTO_ABSOLUTO",
+      "layer": "DETERMINISTIC"
+    },
+    {
+      "rule_id": "RULE_STUDIES_001",
+      "description": "Verificar estudios obligatorios completos: LABORATORIO_BASICO, ECG, EVALUACION_PSICOLOGICA, EVALUACION_NUTRICIONAL, EVALUACION_ANESTESICA",
+      "triggered": true,
+      "result": "TODOS_COMPLETOS",
+      "layer": "DETERMINISTIC"
+    },
+    {
+      "rule_id": "RULE_CONTRAIND_001",
+      "description": "Verificar tumor maligno activo",
+      "triggered": false,
+      "result": "NO_APLICA",
+      "layer": "DETERMINISTIC_HARD_STOP"
+    },
+    {
+      "rule_id": "RULE_CONTRAIND_002",
+      "description": "Verificar trastorno psiquiátrico severo no controlado",
+      "triggered": false,
+      "result": "NO_APLICA",
+      "layer": "DETERMINISTIC_HARD_STOP"
+    },
+    {
+      "rule_id": "RULE_CONTRAIND_003",
+      "description": "Verificar abuso de sustancias activo",
+      "triggered": false,
+      "result": "NO_APLICA",
+      "layer": "DETERMINISTIC_HARD_STOP"
+    },
+    {
+      "rule_id": "RULE_CONTRAIND_004",
+      "description": "Verificar embarazo actual",
+      "triggered": false,
+      "result": "NO_APLICA",
+      "layer": "DETERMINISTIC_HARD_STOP"
+    },
+    {
+      "rule_id": "RULE_CONTRAIND_005",
+      "description": "Verificar enfermedad inflamatoria intestinal activa",
+      "triggered": false,
+      "result": "NO_APLICA",
+      "layer": "DETERMINISTIC_HARD_STOP"
+    },
+    {
+      "rule_id": "RULE_CONFIDENCE_001",
+      "description": "confidence_score < 0.6 → escalar a revisión humana automática",
+      "triggered": false,
+      "result": "CONFIDENCE_ADECUADA_0.91",
+      "layer": "AI_QUALITY_GATE"
+    },
+    {
+      "rule_id": "RULE_HUMAN_REVIEW_ALWAYS",
+      "description": "requires_human_review siempre true para SURGICAL_CANDIDACY",
+      "triggered": true,
+      "result": "HUMAN_REVIEW_ENFORCED",
+      "layer": "COMPLIANCE"
+    }
+  ],
+
+  "audit_trail": {
+    "pre_inference_log": "AI_INFERENCE_START auditId=550e8400-e29b-41d4-a716-446655440000 patientToken=PACIENTE_A3F2C891 classification=SURGICAL_CANDIDACY model=llama3:8b-instruct promptHash=a665a45... requestTime=2026-02-20T14:30:00Z",
+    "post_inference_log": "AI_INFERENCE_COMPLETE auditId=550e8400... patientToken=PACIENTE_A3F2C891 classification=SURGICAL_CANDIDACY confidence=0.910 durationMs=4823 outputHash=b2f3c9... recommendationId=...",
+    "recommendation_id": "Generado por IaRecommendation.create() y persistido en IaRecommendationRepository",
+    "reviewed_by_doctor": false,
+    "_nota_compliance": "El IaRecommendation permanece en estado reviewedByDoctor=false hasta que el médico lo revise explícitamente."
+  }
+}

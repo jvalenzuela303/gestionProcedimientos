@@ -1,0 +1,158 @@
+# =============================================================================
+# Plataforma Bariátrica - Docker Compose Override (DESARROLLO)
+# Este archivo se aplica AUTOMÁTICAMENTE sobre docker-compose.yml en desarrollo.
+# NO usar en producción. Para producción usar solo docker-compose.yml.
+# =============================================================================
+# USO:
+#   Desarrollo (automático):  docker compose up -d
+#   Producción (explícito):   docker compose -f docker-compose.yml up -d
+# =============================================================================
+
+name: bariatric-platform
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # NGINX - En desarrollo exponer también puerto HTTP sin redirigir
+  # ---------------------------------------------------------------------------
+  nginx:
+    # En desarrollo no se requiere certificado real — usar self-signed generado
+    # por ssl/generate-certs.sh
+    environment:
+      - NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/conf.d
+
+  # ---------------------------------------------------------------------------
+  # SPRING BOOT API - Overrides de desarrollo
+  # ---------------------------------------------------------------------------
+  bariatric-api:
+    # En desarrollo hacer build siempre para reflejar cambios de código
+    build:
+      target: development  # Stage de desarrollo en Dockerfile (con devtools)
+      cache_from:
+        - bariatric-api:latest
+
+    environment:
+      SPRING_PROFILES_ACTIVE: development
+      LOG_LEVEL: DEBUG
+      # Devtools para hot reload
+      SPRING_DEVTOOLS_RESTART_ENABLED: "true"
+      SPRING_DEVTOOLS_LIVERELOAD_ENABLED: "true"
+      # En dev mostrar detalles completos de health
+      MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS: always
+      # Reducir tiempos de caducidad JWT para facilitar pruebas
+      JWT_EXPIRATION_MS: 3600000
+      JWT_REFRESH_EXPIRATION_MS: 86400000
+
+    ports:
+      # Exponer puerto de aplicación directamente para pruebas Postman/curl
+      - "8080:8080"
+      # Puerto de management/actuator accesible desde host en dev
+      - "8081:8081"
+      # Puerto de debug remoto Java (JDWP)
+      - "5005:5005"
+
+    # En desarrollo usar volumen de código fuente para hot reload (si aplica)
+    # volumes:
+    #   - ../backend/src:/app/src
+
+  # ---------------------------------------------------------------------------
+  # POSTGRESQL PRIMARY - Exponer puerto para acceso con herramientas externas
+  # En producción NUNCA exponer 5432 al host
+  # ---------------------------------------------------------------------------
+  postgres-primary:
+    ports:
+      # Puerto alternativo: 5432 ocupado por chilecap-postgres
+      - "127.0.0.1:5435:5432"
+    # En dev: agregar a backend_net para poder exponer puerto al host
+    # (db_net es internal:true, Docker no puede bindear puertos desde redes internas)
+    networks:
+      - db_net
+      - backend_net
+
+    environment:
+      # En dev: logging más verboso para troubleshooting
+      POSTGRES_LOG_MIN_DURATION_STATEMENT: "100"
+
+    # Healthcheck más rápido en desarrollo para feedback inmediato
+    healthcheck:
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # POSTGRESQL REPLICA - Exponer en puerto diferente para acceso directo
+  # ---------------------------------------------------------------------------
+  postgres-replica:
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    healthcheck:
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # PGBOUNCER - Exponer para depuración de pool en desarrollo
+  # ---------------------------------------------------------------------------
+  pgbouncer:
+    ports:
+      - "127.0.0.1:6432:5432"
+
+  # ---------------------------------------------------------------------------
+  # REDIS MASTER - Exponer para depuración con redis-cli desde host
+  # ---------------------------------------------------------------------------
+  redis-master:
+    ports:
+      # Puerto alternativo: 6379 ocupado por chilecap-redis
+      - "127.0.0.1:6382:6379"
+
+    healthcheck:
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # REDIS REPLICA - Exponer en puerto diferente
+  # ---------------------------------------------------------------------------
+  redis-replica:
+    ports:
+      - "127.0.0.1:6380:6379"
+
+  # ---------------------------------------------------------------------------
+  # REDIS SENTINELS - Exponer para monitoreo desde host en dev
+  # ---------------------------------------------------------------------------
+  redis-sentinel-1:
+    ports:
+      - "127.0.0.1:26379:26379"
+
+  redis-sentinel-2:
+    ports:
+      - "127.0.0.1:26380:26379"
+
+  redis-sentinel-3:
+    ports:
+      - "127.0.0.1:26381:26379"
+
+  # ---------------------------------------------------------------------------
+  # OLLAMA - Exponer API para pruebas directas desde host
+  # ---------------------------------------------------------------------------
+  ollama:
+    ports:
+      - "127.0.0.1:11434:11434"
+
+    environment:
+      # En dev usar modelo más pequeño para menor uso de memoria
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3}
+
+    # En dev reducir límites de recursos para máquinas de desarrollo
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+        reservations:
+          cpus: "0.5"
+          memory: 2G

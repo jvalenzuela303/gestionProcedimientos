@@ -1,0 +1,373 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bariatric-platform/schemas/ollama-response/v1.0.0",
+  "title": "OllamaUnifiedResponse",
+  "description": "Schema for the unified AI response after JSON parsing from Ollama raw output. The Java ClinicalAiService parses the Ollama raw text and validates it against this schema. If validation fails, the system defaults to PENDIENTE_EVALUACION with requires_human_review=true.",
+  "type": "object",
+  "required": [
+    "evaluation_type",
+    "requires_human_review",
+    "confidence_score",
+    "deterministic_overrides",
+    "model_version",
+    "processing_time_ms",
+    "session_token"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "evaluation_type": {
+      "type": "string",
+      "description": "The type of evaluation this response corresponds to.",
+      "enum": [
+        "SURGICAL_CANDIDACY",
+        "POSTOP_RISK_DETECTION",
+        "DROPOUT_RISK",
+        "CLINICAL_SUMMARY",
+        "GAMIFICATION_GOALS"
+      ]
+    },
+    "requires_human_review": {
+      "type": "boolean",
+      "description": "COMPLIANCE CRITICAL: Must always be true for SURGICAL_CANDIDACY. For other types, set to true when confidence_score < 0.6 or when any ALTO/CRITICO alert is present.",
+      "examples": [true]
+    },
+    "confidence_score": {
+      "type": "number",
+      "description": "AI model confidence in its output. Values below 0.6 trigger automatic human review escalation in the Java layer regardless of this field's value.",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "examples": [0.87]
+    },
+    "deterministic_overrides": {
+      "type": "array",
+      "description": "List of deterministic backend rules that were applied by the Java HybridDecisionEngine AFTER receiving the AI response. These rules have absolute authority over the AI output. Populated by the Java layer, not by Ollama.",
+      "items": {
+        "type": "object",
+        "required": ["rule_id", "description", "effect"],
+        "additionalProperties": false,
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "description": "Identifier of the deterministic rule applied.",
+            "examples": ["RULE_CONTRAIND_001", "RULE_POSTOP_001", "RULE_POSTOP_004"]
+          },
+          "description": {
+            "type": "string",
+            "description": "Human-readable description of the rule and why it was triggered.",
+            "examples": ["Tumor maligno activo — contraindicación absoluta. Resultado cambiado a NO_APTO."]
+          },
+          "effect": {
+            "type": "string",
+            "description": "The effect this override had on the final decision.",
+            "enum": [
+              "CHANGED_TO_NO_APTO",
+              "CHANGED_TO_PENDIENTE_EVALUACION",
+              "CHANGED_TO_CRITICO",
+              "ADDED_MANDATORY_STUDY",
+              "ESCALATED_TO_HUMAN_REVIEW",
+              "BLOCKED_AI_INFERENCE"
+            ]
+          }
+        }
+      }
+    },
+    "model_version": {
+      "type": "string",
+      "description": "The exact Ollama model tag that generated this response. Recorded for audit trail compliance (clinical regulators may require knowledge of which model version generated a recommendation).",
+      "examples": ["llama3:8b-instruct-q4_K_M"]
+    },
+    "processing_time_ms": {
+      "type": "integer",
+      "description": "Total inference time in milliseconds measured by the Java OllamaService. Includes HTTP round-trip to localhost Ollama.",
+      "minimum": 0,
+      "examples": [4500]
+    },
+    "session_token": {
+      "type": "string",
+      "description": "UUID correlating this response to the originating OllamaRequest.metadata.session_token for audit linkage.",
+      "format": "uuid"
+    },
+    "ollama_raw_response_hash": {
+      "type": "string",
+      "description": "SHA-256 hash of the raw Ollama response text before JSON parsing. Enables integrity verification of the stored recommendation.",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "candidacy_result": {
+      "type": "object",
+      "description": "Present when evaluation_type = SURGICAL_CANDIDACY. Contains the parsed AI candidacy evaluation.",
+      "required": [
+        "estado_candidatura",
+        "criterio_principal",
+        "comorbilidades_calificantes",
+        "estudios_faltantes_obligatorios",
+        "estudios_faltantes_recomendados",
+        "recomendaciones_clinicas",
+        "factores_riesgo_quirurgico",
+        "resumen_justificacion"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "estado_candidatura": {
+          "type": "string",
+          "description": "AI-generated candidacy evaluation status before deterministic overrides are applied.",
+          "enum": ["APTO", "NO_APTO", "PENDIENTE_EVALUACION"]
+        },
+        "criterio_principal": {
+          "type": "string",
+          "description": "Primary IFSO criterion that determined the candidacy status.",
+          "minLength": 10,
+          "maxLength": 512
+        },
+        "comorbilidades_calificantes": {
+          "type": "array",
+          "description": "List of comorbidities from the input that qualify for IFSO borderline or exceptional candidacy.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "DIABETES_MELLITUS_TYPE2",
+              "HYPERTENSION",
+              "OBSTRUCTIVE_SLEEP_APNEA",
+              "CORONARY_HEART_DISEASE",
+              "NON_ALCOHOLIC_STEATOHEPATITIS",
+              "OBESITY_HYPOVENTILATION_SYNDROME",
+              "DEPRESSION",
+              "ANXIETY_DISORDER"
+            ]
+          }
+        },
+        "estudios_faltantes_obligatorios": {
+          "type": "array",
+          "description": "Mandatory pre-operative studies absent from estudios_completados. Each missing study here forces PENDIENTE_EVALUACION.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "LABORATORIO_BASICO",
+              "ECG",
+              "EVALUACION_PSICOLOGICA",
+              "EVALUACION_NUTRICIONAL",
+              "EVALUACION_ANESTESICA"
+            ]
+          }
+        },
+        "estudios_faltantes_recomendados": {
+          "type": "array",
+          "description": "Conditionally recommended studies based on patient comorbidities and risk factors.",
+          "items": {
+            "type": "object",
+            "required": ["estudio", "prioridad", "motivo"],
+            "additionalProperties": false,
+            "properties": {
+              "estudio": {
+                "type": "string",
+                "enum": [
+                  "POLISOMNOGRAFIA",
+                  "ENDOSCOPIA_EDA",
+                  "ECOCARDIOGRAMA",
+                  "ESPIROMETRIA"
+                ]
+              },
+              "prioridad": {
+                "type": "string",
+                "enum": ["URGENTE", "RECOMENDADO", "OPCIONAL"]
+              },
+              "motivo": {
+                "type": "string",
+                "description": "Clinical rationale in Spanish.",
+                "minLength": 10
+              }
+            }
+          }
+        },
+        "recomendaciones_clinicas": {
+          "type": "array",
+          "description": "Actionable clinical recommendations for the medical team in clinical Spanish.",
+          "items": {
+            "type": "string",
+            "minLength": 10
+          },
+          "minItems": 0,
+          "maxItems": 10
+        },
+        "factores_riesgo_quirurgico": {
+          "type": "array",
+          "description": "Identified surgical risk factors from the clinical data.",
+          "items": {
+            "type": "object",
+            "required": ["factor", "severidad", "descripcion"],
+            "additionalProperties": false,
+            "properties": {
+              "factor": {
+                "type": "string",
+                "description": "Name of the risk factor.",
+                "minLength": 5
+              },
+              "severidad": {
+                "type": "string",
+                "enum": ["LEVE", "MODERADO", "SEVERO"]
+              },
+              "descripcion": {
+                "type": "string",
+                "description": "Brief clinical explanation of the risk factor and its implications.",
+                "minLength": 10
+              }
+            }
+          }
+        },
+        "resumen_justificacion": {
+          "type": "string",
+          "description": "3-5 sentence clinical summary in Spanish justifying the candidacy decision. Based exclusively on input data — no hallucinated values.",
+          "minLength": 50,
+          "maxLength": 1024
+        }
+      }
+    },
+    "postop_risk_result": {
+      "type": "object",
+      "description": "Present when evaluation_type = POSTOP_RISK_DETECTION. Contains the parsed AI postoperative risk analysis.",
+      "required": [
+        "nivel_alerta",
+        "alertas_detectadas",
+        "tendencia_peso",
+        "cumplimiento_hito",
+        "recomendaciones_inmediatas"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "nivel_alerta": {
+          "type": "string",
+          "description": "Overall alert level derived from the most severe detected alert.",
+          "enum": ["BAJO", "MEDIO", "ALTO", "CRITICO"]
+        },
+        "alertas_detectadas": {
+          "type": "array",
+          "description": "List of clinical alerts detected in the postoperative data.",
+          "items": {
+            "type": "object",
+            "required": ["tipo", "descripcion", "severidad", "accion_requerida", "plazo"],
+            "additionalProperties": false,
+            "properties": {
+              "tipo": {
+                "type": "string",
+                "description": "Alert category in uppercase (e.g., DEFICIENCIA_B12_POSTBYPASS, PEPP_INSUFICIENTE_MES3).",
+                "pattern": "^[A-Z_]+$"
+              },
+              "descripcion": {
+                "type": "string",
+                "description": "Detailed clinical description of the detected alert in Spanish.",
+                "minLength": 20
+              },
+              "severidad": {
+                "type": "string",
+                "enum": ["BAJO", "MEDIO", "ALTO", "CRITICO"]
+              },
+              "accion_requerida": {
+                "type": "string",
+                "description": "Specific action required from the clinical team in Spanish.",
+                "minLength": 10
+              },
+              "plazo": {
+                "type": "string",
+                "description": "Time window for the required action.",
+                "enum": ["INMEDIATO", "24H", "48H", "PROXIMA_CITA"]
+              }
+            }
+          }
+        },
+        "tendencia_peso": {
+          "type": "string",
+          "description": "Weight evolution trend classification based on IFSO expected loss by milestone.",
+          "enum": ["ADECUADA", "LENTA", "ESTANCADA", "REBOTE"]
+        },
+        "cumplimiento_hito": {
+          "type": "boolean",
+          "description": "Whether the patient fully complied with the current follow-up milestone protocol."
+        },
+        "recomendaciones_inmediatas": {
+          "type": "array",
+          "description": "Ordered list of immediate clinical actions in Spanish, prioritized by urgency.",
+          "items": {
+            "type": "string",
+            "minLength": 10
+          },
+          "minItems": 0,
+          "maxItems": 10
+        }
+      }
+    },
+    "fallback_applied": {
+      "type": "boolean",
+      "description": "True when Ollama was unavailable and the response was generated by the deterministic fallback. In this case, confidence_score will be 0.0 and requires_human_review will be true.",
+      "default": false
+    },
+    "fallback_reason": {
+      "type": "string",
+      "description": "Explanation of why the fallback was triggered. Only present when fallback_applied=true.",
+      "examples": [
+        "Ollama service unavailable — connection refused on localhost:11434",
+        "Ollama response was not valid JSON after 3 parse attempts",
+        "Circuit breaker OPEN — too many consecutive Ollama failures"
+      ]
+    }
+  },
+  "examples": [
+    {
+      "evaluation_type": "SURGICAL_CANDIDACY",
+      "requires_human_review": true,
+      "confidence_score": 0.91,
+      "deterministic_overrides": [],
+      "model_version": "llama3:8b-instruct-q4_K_M",
+      "processing_time_ms": 4823,
+      "session_token": "550e8400-e29b-41d4-a716-446655440000",
+      "fallback_applied": false,
+      "candidacy_result": {
+        "estado_candidatura": "APTO",
+        "criterio_principal": "IMC 42.3 supera el umbral IFSO 2022 de 40.0 para candidatura absoluta",
+        "comorbilidades_calificantes": ["HYPERTENSION", "DIABETES_MELLITUS_TYPE2"],
+        "estudios_faltantes_obligatorios": [],
+        "estudios_faltantes_recomendados": [],
+        "recomendaciones_clinicas": [
+          "Paciente cumple criterios IFSO 2022 para candidatura quirúrgica.",
+          "Se recomienda avanzar a selección de técnica quirúrgica."
+        ],
+        "factores_riesgo_quirurgico": [
+          {
+            "factor": "Diabetes Mellitus Tipo 2",
+            "severidad": "MODERADO",
+            "descripcion": "Requiere manejo perioperatorio de glucemia."
+          }
+        ],
+        "resumen_justificacion": "El paciente presenta IMC de 42.3 kg/m², superando el umbral IFSO 2022 para candidatura absoluta. El panel de estudios preoperatorios obligatorios está completo. Se recomienda avanzar a la etapa de selección quirúrgica bajo supervisión médica."
+      }
+    },
+    {
+      "evaluation_type": "SURGICAL_CANDIDACY",
+      "requires_human_review": true,
+      "confidence_score": 0.0,
+      "deterministic_overrides": [
+        {
+          "rule_id": "RULE_CONTRAIND_001",
+          "description": "Tumor maligno activo detectado en historial — contraindicación absoluta. Inferencia Ollama bloqueada.",
+          "effect": "BLOCKED_AI_INFERENCE"
+        }
+      ],
+      "model_version": "N/A",
+      "processing_time_ms": 0,
+      "session_token": "6ba7b811-9dad-11d1-80b4-00c04fd430c9",
+      "fallback_applied": true,
+      "fallback_reason": "Hard-stop rule RULE_CONTRAIND_001 triggered before Ollama inference",
+      "candidacy_result": {
+        "estado_candidatura": "NO_APTO",
+        "criterio_principal": "Contraindicación absoluta: RULE_CONTRAIND_001 — tumor maligno activo",
+        "comorbilidades_calificantes": [],
+        "estudios_faltantes_obligatorios": [],
+        "estudios_faltantes_recomendados": [],
+        "recomendaciones_clinicas": [
+          "Candidatura quirúrgica bariátrica contraindicada de forma absoluta.",
+          "Requiere resolución de la contraindicación antes de cualquier reevaluación."
+        ],
+        "factores_riesgo_quirurgico": [],
+        "resumen_justificacion": "La regla determinística RULE_CONTRAIND_001 (tumor maligno activo) activó un hard-stop. La inferencia de IA no fue ejecutada. El estado NO_APTO es emitido por el motor de reglas determinísticas del backend, no por el modelo de lenguaje."
+      }
+    }
+  ]
+}

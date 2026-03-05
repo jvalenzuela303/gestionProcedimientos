@@ -1,0 +1,297 @@
+# =============================================================================
+# ALERTAS CLÍNICAS — Compliance y Seguridad del Paciente
+# Plataforma Bariátrica — Datos de Salud Sensibles
+# =============================================================================
+# Estas alertas son de MÁXIMA PRIORIDAD desde la perspectiva clínica.
+# Un paciente sin notificación de riesgo critico puede tener consecuencias
+# graves para su salud. El sistema debe garantizar que los alertas lleguen.
+# Ruteadas al email del coordinador clínico + Slack #clinical-alerts
+
+groups:
+  - name: clinical_data_integrity
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # BACKUP FALLIDO — CRITICO para compliance médico
+      # Los datos de pacientes deben tener backup horario mínimo
+      # Si el ultimo backup exitoso fue hace > 3600s (1 hora), alerta CRITICO
+      # La metrica es un gauge que el script backup-db.sh actualiza
+      # -----------------------------------------------------------------------
+      - alert: BackupFailed
+        expr: >
+          (time() - bariatric_backup_last_success_timestamp_seconds) > 3600
+        for: 5m
+        labels:
+          severity: critical
+          team: ops
+          clinical: 'true'
+          page: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/backup-recovery'
+        annotations:
+          summary: 'CRITICO — Backup de datos clinicos fallido por > 1 hora'
+          description: >
+            El ultimo backup exitoso fue hace
+            {{ $value | humanizeDuration }}.
+            Los datos clinicos de pacientes NO estan siendo respaldados.
+            Esto es una violacion del protocolo de compliance medico.
+            Verificar: systemctl status bariatric-backup-hourly
+            Logs: /opt/bariatrica/logs/backup/
+            Script: /opt/bariatrica/scripts/backup-db.sh
+
+      # -----------------------------------------------------------------------
+      # BACKUP NO REGISTRADO — metrica no disponible
+      # Si la metrica no existe, el proceso de backup puede no estar corriendo
+      # -----------------------------------------------------------------------
+      - alert: BackupMetricMissing
+        expr: >
+          absent(bariatric_backup_last_success_timestamp_seconds)
+        for: 15m
+        labels:
+          severity: critical
+          team: ops
+          clinical: 'true'
+        annotations:
+          summary: 'Metrica de backup no registrada — proceso de backup desconocido'
+          description: >
+            La metrica bariatric_backup_last_success_timestamp_seconds no existe
+            en Prometheus. El proceso de backup puede no estar exponiendo metricas
+            o nunca se ha ejecutado correctamente. Verificar configuracion del
+            script backup-db.sh y su integración con Pushgateway.
+
+  # ---------------------------------------------------------------------------
+  - name: clinical_api_errors
+    interval: 15s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # ERRORES EN ENDPOINTS CLÍNICOS — CRITICO
+      # Los endpoints de pacientes y cirugías son el core del sistema.
+      # Errores > 1% en estos endpoints afectan la atención del paciente.
+      # -----------------------------------------------------------------------
+      - alert: ClinicalEndpointErrors
+        expr: >
+          (
+            sum(rate(http_server_requests_seconds_count{
+              job="bariatric-api",
+              status=~"5..",
+              uri=~"/api/v1/patients.*|/api/v1/surgeries.*|/api/v1/records.*"
+            }[5m]))
+            /
+            sum(rate(http_server_requests_seconds_count{
+              job="bariatric-api",
+              uri=~"/api/v1/patients.*|/api/v1/surgeries.*|/api/v1/records.*"
+            }[5m]))
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          team: backend
+          clinical: 'true'
+          page: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/clinical-api-errors'
+        annotations:
+          summary: 'CRITICO — Errores en endpoints clinicos (>1%)'
+          description: >
+            La tasa de errores 5xx en endpoints clinicos es
+            {{ $value | humanizePercentage }}.
+            Los profesionales de salud no pueden acceder a expedientes
+            de pacientes de forma confiable. Esto es una emergencia clinica.
+            Revisar logs de Spring Boot inmediatamente.
+
+      # -----------------------------------------------------------------------
+      # LATENCIA ALTA EN ENDPOINTS CLÍNICOS
+      # Los clinicos esperando > 2s para ver un expediente es inaceptable
+      # -----------------------------------------------------------------------
+      - alert: ClinicalEndpointLatencyHigh
+        expr: >
+          histogram_quantile(
+            0.95,
+            sum(rate(http_server_requests_seconds_bucket{
+              job="bariatric-api",
+              uri=~"/api/v1/patients.*|/api/v1/surgeries.*|/api/v1/records.*"
+            }[5m])) by (le, uri)
+          ) > 2.0
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+          clinical: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/clinical-latency'
+        annotations:
+          summary: 'Latencia alta en endpoint clinico {{ $labels.uri }} (p95 > 2s)'
+          description: >
+            El percentil 95 de latencia en {{ $labels.uri }} es
+            {{ $value | humanizeDuration }}.
+            Los profesionales de salud estan esperando demasiado para
+            acceder a informacion clinica. Revisar queries lentas en PostgreSQL.
+
+  # ---------------------------------------------------------------------------
+  - name: clinical_patient_monitoring
+    interval: 60s              # Alertas clinicas evaluadas cada minuto
+    rules:
+
+      # -----------------------------------------------------------------------
+      # PACIENTES DE RIESGO CRITICO SIN NOTIFICACIÓN
+      # Si un paciente fue clasificado CRITICO por el modelo IA y no ha
+      # recibido follow-up en 24 horas, alerta al coordinador clinico
+      # -----------------------------------------------------------------------
+      - alert: HighDropoutRiskPatientsUnnotified
+        expr: >
+          bariatric_patients_high_dropout_risk_unnotified_count > 0
+        for: 60m
+        labels:
+          severity: warning
+          team: clinical
+          clinical: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/patient-followup'
+        annotations:
+          summary: '{{ $value }} pacientes con riesgo critico sin notificacion > 24h'
+          description: >
+            Hay {{ $value }} pacientes clasificados con riesgo CRITICO de abandono
+            que no han recibido contacto de seguimiento en las ultimas 24 horas.
+            El sistema de notificaciones puede estar fallando o el equipo clinico
+            necesita priorizar estos casos. Revisar el dashboard de pacientes
+            en riesgo: https://bariatrica.local/dashboard/patients-at-risk
+
+      # -----------------------------------------------------------------------
+      # EVALUACIONES DE RIESGO DETENIDAS
+      # Si no se han generado evaluaciones de riesgo en > 2 horas, puede
+      # indicar que el pipeline de IA o el batch processor esta caido
+      # -----------------------------------------------------------------------
+      - alert: RiskEvaluationsPaused
+        expr: >
+          (time() - bariatric_last_risk_evaluation_timestamp_seconds) > 7200
+        for: 10m
+        labels:
+          severity: warning
+          team: ai
+          clinical: 'true'
+        annotations:
+          summary: 'Evaluaciones de riesgo pausadas por > 2 horas'
+          description: >
+            No se han generado nuevas evaluaciones de riesgo de pacientes
+            en las ultimas {{ $value | humanizeDuration }}.
+            Verificar: estado de Ollama, job de evaluacion batch,
+            conexion de la API con el servicio de IA.
+
+      # -----------------------------------------------------------------------
+      # IA DEMASIADO LENTA PARA EVALUACIONES
+      # p50 > 5s durante 15 minutos — el pipeline de evaluacion se atrasara
+      # -----------------------------------------------------------------------
+      - alert: AiResponseSlow
+        expr: >
+          histogram_quantile(
+            0.50,
+            sum(rate(bariatric_ai_evaluation_duration_seconds_bucket[10m])) by (le)
+          ) > 5
+        for: 15m
+        labels:
+          severity: warning
+          team: ai
+          clinical: 'true'
+        annotations:
+          summary: 'IA lenta — evaluaciones clinicas demoradas (p50 > 5s)'
+          description: >
+            La mediana de tiempo de evaluacion IA es {{ $value | humanizeDuration }}.
+            Las evaluaciones de riesgo de pacientes se acumularan.
+            Si hay muchos pacientes pendientes, considerar incrementar
+            los recursos asignados a Ollama o distribuir la carga en horarios
+            de menor uso clinico.
+
+  # ---------------------------------------------------------------------------
+  - name: clinical_authentication
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # INTENTOS DE LOGIN FALLIDOS MASIVOS
+      # > 10 intentos fallidos/min puede indicar ataque de fuerza bruta
+      # Los datos clinicos son sensibles — proteccion de acceso es critica
+      # -----------------------------------------------------------------------
+      - alert: BruteForceAttackDetected
+        expr: >
+          rate(bariatric_login_failures_total[5m]) * 60 > 10
+        for: 2m
+        labels:
+          severity: critical
+          team: security
+          clinical: 'true'
+          page: 'true'
+        annotations:
+          summary: 'Posible ataque de fuerza bruta — {{ $value | humanize }} fallos/min'
+          description: >
+            Se detectaron {{ $value | humanize }} intentos de login fallidos
+            por minuto. Esto puede indicar un ataque de fuerza bruta contra
+            cuentas de profesionales de salud.
+            Nginx deberia estar rate-limiting esto — verificar configuracion.
+            Revisar logs: docker compose logs nginx | grep "limit_req"
+
+      # -----------------------------------------------------------------------
+      # TOKENS JWT EXPIRADOS — muchos usuarios deslogueados
+      # -----------------------------------------------------------------------
+      - alert: JwtTokenRefreshFailuresHigh
+        expr: >
+          rate(bariatric_jwt_refresh_failures_total[5m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+          clinical: 'true'
+        annotations:
+          summary: 'Alta tasa de fallos de refresh de JWT ({{ $value | humanize }}/s)'
+          description: >
+            Los usuarios estan experimentando fallos al renovar sus tokens JWT.
+            Esto puede indicar: Redis caido (tokens en blacklist no accesibles),
+            configuracion incorrecta de claves JWT, o un ataque de replay.
+
+  # ---------------------------------------------------------------------------
+  - name: clinical_compliance
+    interval: 300s             # Alertas de compliance evaluadas cada 5 minutos
+    rules:
+
+      # -----------------------------------------------------------------------
+      # LOGS DE AUDITORÍA NO LLEGANDO A LOKI
+      # Para compliance medico, todos los accesos a datos de pacientes
+      # deben ser auditados y retenidos 90 dias
+      # -----------------------------------------------------------------------
+      - alert: AuditLogsNotIngested
+        expr: >
+          (time() - loki_ingester_last_successful_stream_push_timestamp_seconds) > 300
+        for: 10m
+        labels:
+          severity: critical
+          team: ops
+          clinical: 'true'
+          compliance: 'true'
+        annotations:
+          summary: 'CRITICO — Logs de auditoria no llegando a Loki'
+          description: >
+            Loki no ha recibido logs en {{ $value | humanizeDuration }}.
+            Los logs de acceso a datos clinicos deben ser retenidos 90 dias
+            para compliance medico. Si Loki esta caido, verificar:
+            docker compose ps loki promtail
+
+      # -----------------------------------------------------------------------
+      # RETENCIÓN DE LOGS EN RIESGO — disco de Loki
+      # -----------------------------------------------------------------------
+      - alert: LokiStorageLow
+        expr: >
+          (
+            node_filesystem_avail_bytes{mountpoint="/opt/bariatrica/data"}
+            /
+            node_filesystem_size_bytes{mountpoint="/opt/bariatrica/data"}
+          ) < 0.15
+        for: 5m
+        labels:
+          severity: critical
+          team: ops
+          clinical: 'true'
+          compliance: 'true'
+        annotations:
+          summary: 'Almacenamiento de Loki bajo — retención de logs en riesgo'
+          description: >
+            El almacenamiento de datos (incluido Loki) tiene solo
+            {{ $value | humanizePercentage }} libre.
+            La retencion de 90 dias de logs clinicos puede verse comprometida.
+            Ampliar almacenamiento antes de que los logs comiencen a descartarse.

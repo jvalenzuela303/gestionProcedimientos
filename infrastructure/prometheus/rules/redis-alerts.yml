@@ -1,0 +1,224 @@
+# =============================================================================
+# ALERTAS REDIS — Cache y Sesiones
+# Plataforma Bariátrica — JWT Sessions y Cache Clínico
+# =============================================================================
+# Redis almacena: JWT refresh tokens, cache de expedientes, sesiones de usuarios
+# Pérdida de Redis = logout de todos los usuarios + degradación de rendimiento
+
+groups:
+  - name: redis_availability
+    interval: 15s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # REDIS MASTER CAÍDO
+      # CRITICAL — sin Redis, los refresh tokens no funcionan y el sistema de
+      # caché clínico falla. Los usuarios no pueden autenticarse.
+      # -----------------------------------------------------------------------
+      - alert: RedisMasterDown
+        expr: up{job="redis", role="master"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          team: backend
+          page: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/redis-failover'
+        annotations:
+          summary: 'CRITICO — Redis Master CAIDO'
+          description: >
+            Redis Master no responde al exporter. Todos los usuarios perderan
+            sus sesiones activas y la cache clinica estara inoperante.
+            Verificar: docker compose ps redis-master
+            Si confirmado caido, Sentinel deberia promover replica automaticamente.
+            Verificar Sentinel: docker exec redis-sentinel-1 redis-cli -p 26379 sentinel masters
+
+      # -----------------------------------------------------------------------
+      # REDIS REPLICA CAÍDA
+      # WARNING — sin replica, no hay HA para Redis
+      # -----------------------------------------------------------------------
+      - alert: RedisReplicaDown
+        expr: >
+          redis_connected_slaves{job="redis", role="master"} < 1
+        for: 2m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/redis-replica'
+        annotations:
+          summary: 'Redis sin replicas conectadas'
+          description: >
+            El Redis Master reporta {{ $value }} replicas conectadas (minimo: 1).
+            Sin replica, no hay failover automatico disponible via Sentinel.
+            Verificar: docker compose ps redis-replica
+
+      # -----------------------------------------------------------------------
+      # QUORUM DE SENTINEL FALLANDO
+      # < 2 sentinels disponibles = sin failover automatico
+      # Sentinel requiere quorum de 2 de 3 para promover replica
+      # -----------------------------------------------------------------------
+      - alert: RedisSentinelQuorumFailed
+        expr: >
+          redis_sentinel_sentinels{job="redis"} < 2
+        for: 1m
+        labels:
+          severity: critical
+          team: backend
+          page: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/redis-sentinel'
+        annotations:
+          summary: 'CRITICO — Quorum de Redis Sentinel perdido'
+          description: >
+            Solo {{ $value }} sentinel(s) disponibles (minimo quorum: 2).
+            El failover automatico de Redis esta DESHABILITADO.
+            Si el master falla ahora, intervencion manual es requerida.
+            Verificar: docker compose ps redis-sentinel-1 redis-sentinel-2 redis-sentinel-3
+
+  # ---------------------------------------------------------------------------
+  - name: redis_memory
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # MEMORIA REDIS ALTA — WARNING
+      # > 85% del maxmemory configurado — Redis comenzara a evict keys
+      # La politica es allkeys-lru: se pueden perder tokens de sesion
+      # -----------------------------------------------------------------------
+      - alert: RedisMemoryHigh
+        expr: >
+          (
+            redis_memory_used_bytes{job="redis", role="master"}
+            /
+            redis_config_maxmemory{job="redis", role="master"}
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/redis-memory'
+        annotations:
+          summary: 'Memoria Redis alta — {{ $value | humanizePercentage }} del maxmemory'
+          description: >
+            Redis esta usando {{ $value | humanizePercentage }} de su memoria maxima
+            configurada. Redis comenzara a evictar keys (politica: allkeys-lru).
+            Esto puede causar que sesiones de usuarios sean eliminadas prematuramente.
+            Considerar: incrementar maxmemory en redis.conf, revisar TTLs de keys.
+
+      # -----------------------------------------------------------------------
+      # EVICTIONS ACTIVAS — sesiones siendo eliminadas
+      # -----------------------------------------------------------------------
+      - alert: RedisEvictionsActive
+        expr: >
+          rate(redis_evicted_keys_total{job="redis", role="master"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: 'Redis esta evictando keys ({{ $value | humanize }}/s)'
+          description: >
+            Redis esta evictando {{ $value | humanize }} keys por segundo.
+            Las sesiones de usuarios clinicos pueden ser eliminadas antes
+            de que expiren naturalmente. Incrementar maxmemory de Redis.
+
+      # -----------------------------------------------------------------------
+      # MEMORIA RSS ALTA — problema de fragmentación
+      # RSS >> used_memory indica fragmentacion severa
+      # -----------------------------------------------------------------------
+      - alert: RedisMemoryFragmentationHigh
+        expr: >
+          redis_mem_fragmentation_ratio{job="redis", role="master"} > 2.0
+        for: 15m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: 'Fragmentacion de memoria Redis alta (ratio: {{ $value }})'
+          description: >
+            El ratio de fragmentacion de Redis es {{ $value }} (optimo: 1.0-1.5).
+            Valores > 2.0 indican fragmentacion severa del allocator.
+            Considerar: MEMORY PURGE o reinicio programado de Redis en ventana de mantenimiento.
+
+  # ---------------------------------------------------------------------------
+  - name: redis_performance
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # CLIENTES CONECTADOS ALTO
+      # > 100 conexiones directas es inusual con PgBouncer
+      # -----------------------------------------------------------------------
+      - alert: RedisConnectedClientsHigh
+        expr: >
+          redis_connected_clients{job="redis", role="master"} > 100
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: 'Numero alto de clientes conectados a Redis ({{ $value }})'
+          description: >
+            Redis tiene {{ $value }} clientes conectados (umbral: 100).
+            Cada instancia de bariatric-api deberia tener un pool de conexiones
+            limitado. Verificar configuracion de Lettuce/Jedis en la app.
+
+      # -----------------------------------------------------------------------
+      # LATENCIA DE COMANDOS ALTA
+      # Redis deberia ser < 1ms en operaciones normales
+      # -----------------------------------------------------------------------
+      - alert: RedisCommandLatencyHigh
+        expr: >
+          redis_commands_duration_seconds_total{job="redis"} / redis_commands_processed_total{job="redis"} > 0.005
+        for: 5m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: 'Latencia promedio de comandos Redis alta (>5ms)'
+          description: >
+            La latencia promedio de comandos Redis es mayor a 5ms.
+            Redis en condiciones normales debe responder en < 1ms.
+            Revisar comandos bloqueantes (KEYS, SMEMBERS grande) o presion de memoria.
+
+      # -----------------------------------------------------------------------
+      # HIT RATIO DE CACHE BAJO
+      # < 80% de hit ratio indica que el cache no es efectivo
+      # -----------------------------------------------------------------------
+      - alert: RedisCacheHitRatioLow
+        expr: >
+          (
+            rate(redis_keyspace_hits_total{job="redis", role="master"}[5m])
+            /
+            (
+              rate(redis_keyspace_hits_total{job="redis", role="master"}[5m])
+              +
+              rate(redis_keyspace_misses_total{job="redis", role="master"}[5m])
+            )
+          ) < 0.80
+        for: 15m
+        labels:
+          severity: warning
+          team: backend
+        annotations:
+          summary: 'Hit ratio de cache Redis bajo ({{ $value | humanizePercentage }})'
+          description: >
+            El hit ratio del cache Redis es {{ $value | humanizePercentage }}
+            (umbral minimo: 80%). Un hit ratio bajo puede indicar que los
+            TTLs son muy cortos, que hay demasiados keys distintos, o que
+            la politica de eviccion esta descartando keys frecuentemente usadas.
+
+      # -----------------------------------------------------------------------
+      # CONEXIONES RECHAZADAS — maxclients alcanzado
+      # -----------------------------------------------------------------------
+      - alert: RedisConnectionsRejected
+        expr: >
+          rate(redis_rejected_connections_total{job="redis", role="master"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          team: backend
+        annotations:
+          summary: 'Redis rechazando conexiones (maxclients alcanzado)'
+          description: >
+            Redis esta rechazando {{ $value | humanize }} conexiones por segundo.
+            Se ha alcanzado el limite maxclients. La API no puede conectarse a Redis.
+            Incrementar maxclients en redis.conf o reducir conexiones de la aplicacion.

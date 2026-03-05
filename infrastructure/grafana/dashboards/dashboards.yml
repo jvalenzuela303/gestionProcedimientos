@@ -1,0 +1,59 @@
+# =============================================================================
+# GRAFANA — Provisioning de Dashboards
+# Plataforma Bariátrica — Observabilidad
+# =============================================================================
+# Este archivo configura de dónde Grafana carga los dashboards automáticamente.
+# Los archivos JSON de dashboards se montan en /etc/grafana/provisioning/dashboards/
+# Grafana escanea el directorio y carga/actualiza dashboards al iniciar.
+
+apiVersion: 1
+
+providers:
+
+  # ---------------------------------------------------------------------------
+  # PROVIDER PRINCIPAL — Dashboards del stack de producción
+  # ---------------------------------------------------------------------------
+  - name: 'bariatrica-dashboards'
+    orgId: 1
+    folder: 'Bariatrica - Produccion'   # Carpeta en Grafana UI
+    folderUid: 'bariatrica-prod'
+    type: file
+    # Cargar dashboards desde este directorio dentro del contenedor
+    options:
+      path: '/etc/grafana/provisioning/dashboards'
+    # Actualizar dashboard en Grafana cuando el archivo JSON cambie en disco
+    updateIntervalSeconds: 30
+    # No permitir edicion en UI — solo por codigo (IaC)
+    # Si se necesita editar, modificar el JSON y recargar
+    allowUiUpdates: false
+    # Si el dashboard fue eliminado de disco, eliminarlo de Grafana tambien
+    disableDeletion: false
+
+  # ---------------------------------------------------------------------------
+  # PROVIDER DASHBOARDS CLINICOS — Requieren permisos especiales
+  # Los dashboards clinicos solo son visibles para el equipo medico
+  # ---------------------------------------------------------------------------
+  - name: 'bariatrica-clinical-dashboards'
+    orgId: 1
+    folder: 'Bariatrica - Clinico'
+    folderUid: 'bariatrica-clinical'
+    type: file
+    options:
+      path: '/etc/grafana/provisioning/dashboards/clinical'
+    updateIntervalSeconds: 60
+    allowUiUpdates: false
+    disableDeletion: false
+
+  # ---------------------------------------------------------------------------
+  # PROVIDER DASHBOARDS SRE — Operaciones e infraestructura
+  # ---------------------------------------------------------------------------
+  - name: 'bariatrica-sre-dashboards'
+    orgId: 1
+    folder: 'Bariatrica - SRE'
+    folderUid: 'bariatrica-sre'
+    type: file
+    options:
+      path: '/etc/grafana/provisioning/dashboards/sre'
+    updateIntervalSeconds: 60
+    allowUiUpdates: false
+    disableDeletion: false

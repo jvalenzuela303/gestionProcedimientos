@@ -1,0 +1,306 @@
+﻿ESPECIFICACIÓN TÉCNICA
+Plataforma de Alta Disponibilidad para la Gestión Integral del Paciente Bariátrico
+
+1. Introducción
+1.1 Propósito
+
+Definir la arquitectura, lineamientos funcionales y no funcionales para el diseño e implementación de una aplicación de alta disponibilidad orientada a la gestión integral del ciclo de vida del paciente bariátrico, desde la evaluación inicial hasta el seguimiento postoperatorio prolongado.
+El sistema debe:
+    • Optimizar la toma de decisiones clínicas mediante IA.
+    • Garantizar interoperabilidad de datos clínicos.
+    • Maximizar la adherencia y retención del paciente.
+    • Permitir a médicos operar transversalmente entre múltiples centros clínicos.
+    • Asegurar cumplimiento normativo y protección de datos sensibles.
+
+2. Alcance del Sistema
+La solución contempla:
+    • App móvil multiplataforma (Flutter).
+    • Backend API en Java.
+    • Base de datos PostgreSQL.
+    • Redis para cache y sesiones.
+    • Motor de IA local basado en Ollama (Llama 3).
+    • Infraestructura Linux de alta disponibilidad.
+    • Módulo clínico, administrativo y tecnológico integrados.
+
+3. Pilar Clínico
+3.1 Gestión del Ciclo de Vida del Paciente
+Fases Cubiertas:
+    1. Registro y Pre-evaluación
+    2. Evaluación clínica
+    3. Preparación preoperatoria
+    4. Coordinación quirúrgica
+    5. Seguimiento postoperatorio
+    6. Seguimiento nutricional y psicológico
+    7. Retención a largo plazo
+
+3.2 Evaluación de Candidatura a Cirugía Bariátrica
+El sistema debe permitir:
+    • Registro estructurado de:
+        ◦ IMC
+        ◦ Comorbilidades (diabetes, HTA, apnea del sueño)
+        ◦ Historial quirúrgico
+        ◦ Tratamientos previos
+    • Validación automática según criterios clínicos (reglas parametrizables).
+    • Evaluación asistida por IA (Llama 3 vía Ollama).
+    • Generación automática de:
+        ◦ Estado del paciente: Apto / No apto / Pendiente
+        ◦ Lista de antecedentes faltantes
+        ◦ Recomendaciones clínicas sugeridas
+
+3.3 Ficha Clínica Electrónica
+Debe cumplir estándares de historia clínica digital:
+    • Datos demográficos.
+    • Antecedentes médicos.
+    • Exámenes (PDF, imágenes DICOM opcional).
+    • Registro de consultas.
+    • Evolución médica estructurada.
+    • Consentimientos informados firmados digitalmente.
+    • Registro fotográfico evolutivo (con timestamp y hash de integridad).
+Interoperabilidad:
+    • Exportación en formato compatible con FHIR (HL7).
+    • API RESTful estructurada.
+    • JSON estandarizado con versionamiento.
+
+3.4 Seguimiento Clínico Estructurado
+Seguimiento Preoperatorio:
+    • Checklist obligatorio.
+    • Control nutricional.
+    • Evaluación psicológica.
+    • Validación anestésica.
+Seguimiento Postoperatorio:
+    • Control por hitos (1 mes, 3 meses, 6 meses, 12 meses).
+    • Registro de peso, IMC, composición corporal.
+    • Registro de síntomas.
+    • Registro de complicaciones.
+    • Alertas automáticas por desviaciones.
+
+3.5 Inteligencia Artificial Clínica
+Motor: Ollama (Llama 3) desplegado localmente.
+Funciones:
+    • Análisis de datos estructurados.
+    • Detección de riesgos.
+    • Sugerencia de estudios faltantes.
+    • Predicción de riesgo de abandono.
+    • Generación de resumen clínico automatizado.
+    • Generación de recomendaciones personalizadas.
+Modelo híbrido:
+    • Reglas determinísticas (backend).
+    • Modelo LLM para interpretación contextual.
+    • Registro auditable de recomendaciones IA (trazabilidad).
+
+4. Pilar Administrativo
+4.1 Multi-Centro y Multi-Doctor
+Problema detectado:
+    • Médicos trabajan en múltiples centros.
+    • Centros no comparten seguimiento.
+    • Pérdida de pacientes aptos.
+Solución:
+Modelo multi-tenant:
+    • Entidad Doctor (puede pertenecer a múltiples centros).
+    • Entidad Centro Clínico.
+    • Relación Doctor–Centro.
+    • Agenda independiente por centro.
+    • Paciente vinculado al doctor, no al centro exclusivamente.
+
+4.2 Gestión de Agendas
+    • Visualización por centro.
+    • Calendario quirúrgico.
+    • Límite configurable de cirugías por día.
+    • Métrica: operaciones por día por centro.
+    • Integración con notificaciones automáticas.
+
+4.3 Métricas Administrativas
+KPIs:
+    • Tasa de conversión evaluación → cirugía.
+    • Retención postoperatoria.
+    • Tasa de abandono.
+    • Cantidad de cirugías por doctor.
+    • Cantidad de cirugías por centro.
+    • Tiempo promedio hasta cirugía.
+    • Cumplimiento de controles.
+Dashboard administrativo en tiempo real.
+
+4.4 Retención de Pacientes
+Estrategias integradas:
+1. Registro Fotográfico
+    • Comparativas antes/después.
+    • Línea de tiempo visual.
+2. Programa de Metas
+    • Metas personalizadas por IA.
+    • Seguimiento de cumplimiento.
+3. Sistema de Puntos
+    • Gamificación.
+    • Incentivos digitales.
+4. Recordatorios Inteligentes
+    • Notificaciones push adaptativas.
+    • Ajustadas según riesgo de abandono.
+5. Seguimiento Psicológico
+    • Registro estructurado.
+    • Alertas por indicadores de riesgo emocional.
+
+5. Pilar Tecnológico
+5.1 Arquitectura General
+Arquitectura en capas:
+    • Frontend (Flutter)
+    • API REST (Java)
+    • Base de datos (PostgreSQL)
+    • Cache y sesiones (Redis)
+    • IA local (Ollama Llama 3)
+    • Infraestructura Linux HA
+Separación en dos ambientes:
+    1. Ambiente Apps
+    2. Ambiente Backend
+
+5.2 Frontend – Flutter
+Características:
+    • Multiplataforma (iOS / Android).
+    • Arquitectura Clean Architecture.
+    • Gestión de estado: BLoC o Riverpod.
+    • Autenticación JWT.
+    • Encriptación local.
+Memory Store
+Uso:
+    • Guardado temporal offline.
+    • Buffer antes de envío al backend.
+    • Modo resiliente ante pérdida de conexión.
+Estrategia:
+    • SQLite local.
+    • Sincronización automática.
+    • Manejo de conflictos por versión.
+
+5.3 Backend – Java
+Framework sugerido:
+    • Spring Boot.
+Características:
+    • API RESTful versionada.
+    • Seguridad con Spring Security.
+    • JWT + Refresh Tokens.
+    • Auditoría completa.
+    • Logs estructurados.
+
+5.4 Base de Datos
+PostgreSQL
+Modelo relacional normalizado:
+Tablas principales:
+    • users
+    • doctors
+    • clinical_centers
+    • patients
+    • clinical_records
+    • surgeries
+    • appointments
+    • psychological_followups
+    • notifications
+    • points_program
+    • photo_evolution
+Alta disponibilidad:
+    • Replicación primaria-secundaria.
+    • Backup automático.
+    • WAL archiving.
+
+5.5 Redis
+Uso:
+    • Cache de consultas frecuentes.
+    • Sesiones activas.
+    • Rate limiting.
+    • Control de concurrencia.
+
+5.6 Infraestructura Linux
+Requisitos:
+    • Load balancer.
+    • Múltiples instancias backend.
+    • Docker + Docker Compose .
+    • Monitoreo (Prometheus + Grafana).
+    • Logs centralizados.
+Alta Disponibilidad:
+    • Failover automático.
+    • Health checks.
+    • Rolling updates.
+
+5.7 Seguridad
+    • Encriptación TLS 1.3.
+    • Encriptación en reposo (AES-256).
+    • RBAC (roles: paciente, doctor, admin).
+    • Consentimientos trazables.
+    • Auditoría completa.
+    • Tokenización de datos sensibles.
+Cumplimiento sugerido:
+    • HIPAA (si aplica).
+    • GDPR / Ley local de protección de datos.
+
+6. Interoperabilidad
+Estándares:
+    • HL7 FHIR.
+    • JSON estructurado.
+    • Exportación PDF firmada.
+    • API pública con autenticación OAuth2.
+Capacidad de integrar:
+    • Laboratorios externos.
+    • Centros clínicos.
+    • Sistemas HIS existentes.
+
+7. Modelo de IA – Ollama + Llama 3
+Arquitectura:
+Flutter → Backend → Servicio IA local (Ollama)
+Funciones:
+    • Prompt estructurado.
+    • Contexto clínico anonimizado.
+    • Control de tokens.
+    • Registro de decisiones.
+Ventajas:
+    • Procesamiento local.
+    • Control de datos.
+    • Menor dependencia externa.
+    • Reducción de costos.
+
+8. Requisitos No Funcionales
+Disponibilidad
+    • SLA objetivo: 99.9% o superior.
+Escalabilidad
+    • Horizontal para backend.
+    • Cache distribuido.
+Performance
+    • Respuesta API < 300ms.
+    • Evaluación IA < 3 segundos promedio.
+Seguridad
+    • Autenticación multifactor opcional.
+    • Protección contra OWASP Top 10.
+
+9. Modelo de Gobernanza de Datos
+    • Versionamiento de ficha clínica.
+    • Trazabilidad de modificaciones.
+    • Firma digital de consentimientos.
+    • Control de acceso granular.
+    • Data Lake opcional para análisis poblacional.
+
+10. Roadmap de Implementación
+Fase 1:
+    • Registro paciente.
+    • Evaluación básica.
+    • Backend base.
+    • Dashboard médico.
+Fase 2:
+    • Seguimiento estructurado.
+    • Notificaciones.
+    • Agenda quirúrgica.
+Fase 3:
+    • IA integrada.
+    • Gamificación.
+    • Reportería avanzada.
+Fase 4:
+    • Interoperabilidad FHIR.
+    • Analítica predictiva.
+    • Optimización de retención.
+
+11. Beneficios Estratégicos
+    • Reducción de pérdida de pacientes aptos.
+    • Incremento en tasa de cirugía.
+    • Mejora de adherencia postoperatoria.
+    • Centralización multi-centro.
+    • Toma de decisiones basada en datos.
+    • Diferenciación competitiva del doctor.
+
+12. Conclusión
+La solución propuesta integra de manera sólida los pilares clínico, administrativo y tecnológico para resolver la fragmentación del seguimiento bariátrico, maximizar retención, y mejorar resultados clínicos mediante inteligencia artificial local y arquitectura de alta disponibilidad.
+Se establece una base robusta, escalable y segura para transformar la gestión integral del paciente bariátrico en un modelo digital centrado en datos, adherencia y continuidad clínica.
+

@@ -1,0 +1,204 @@
+# =============================================================================
+# LOKI — Configuración de Agregación de Logs
+# Plataforma Bariátrica — Compliance médico: retención 90 días
+# Versión: Loki 3.4.1
+# =============================================================================
+# Loki almacena logs estructurados de todos los servicios.
+# Retención 2160h (90 días) requerida por normativa de datos médicos.
+# Auth deshabilitado — comunicación solo dentro de red Docker interna.
+
+# No requerir autenticación — red interna Docker es la barrera de seguridad
+auth_enabled: false
+
+# =============================================================================
+# SERVIDOR HTTP Y GRPC
+# =============================================================================
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  # Log level del servidor Loki (no de los logs que ingesta)
+  log_level: warn
+  # Limitar tamaño de cuerpo HTTP para evitar logs gigantes
+  http_server_max_recv_msg_size: 33554432  # 32MB
+  grpc_server_max_recv_msg_size: 33554432  # 32MB
+
+# =============================================================================
+# PATHS COMUNES
+# =============================================================================
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      # Directorio de chunks (datos comprimidos de logs)
+      chunks_directory: /loki/chunks
+      # Directorio de reglas de alerting
+      rules_directory: /loki/rules
+  replication_factor: 1          # Single-node deployment — sin replicación
+  ring:
+    kvstore:
+      store: inmemory            # Estado del ring en memoria (single-node)
+
+# =============================================================================
+# CONFIGURACIÓN DE QUERY
+# =============================================================================
+query_range:
+  # Cache de resultados de queries en memoria para consultas frecuentes
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100         # 100MB de cache para queries frecuentes
+
+# =============================================================================
+# ESQUEMA DE ALMACENAMIENTO
+# TSDB es el índice recomendado para Loki 3.x — mejor rendimiento que boltdb
+# =============================================================================
+schema_config:
+  configs:
+    - from: '2024-01-01'          # Fecha de inicio del esquema
+      store: tsdb                 # Índice TSDB — recomendado para Loki 3.x
+      object_store: filesystem    # Almacenamiento local en filesystem
+      schema: v13                 # Schema versión 13 — más reciente en Loki 3.x
+      index:
+        prefix: index_            # Prefijo para archivos de índice
+        period: 24h               # Un archivo de índice por día
+
+# =============================================================================
+# RULER (Alerting desde Loki)
+# Permite definir alertas basadas en patrones de logs
+# =============================================================================
+ruler:
+  alertmanager_url: 'http://alertmanager:9093'
+  enable_api: true
+  ring:
+    kvstore:
+      store: inmemory
+
+# =============================================================================
+# CONFIGURACIÓN DEL INGESTER
+# El ingester recibe logs de Promtail y los escribe a chunks
+# =============================================================================
+ingester:
+  # Tiempo que los logs residen en memoria antes de ser escritos a disco
+  # Flush cada 5 minutos para mantener latencia de query baja
+  chunk_idle_period: 5m
+  # Tamaño máximo de chunk antes de flushear
+  chunk_target_size: 1572864      # 1.5MB por chunk
+  # Máximo tiempo de retención en memoria antes de flushear
+  max_chunk_age: 2h
+  # Flush a disco cada 5 minutos también
+  flush_period: 5m
+  wal:
+    # Write-Ahead Log para durabilidad — en caso de crash, recuperar logs
+    enabled: true
+    dir: /loki/wal
+    flush_on_shutdown: true
+    replay_memory_ceiling: 256MB
+
+# =============================================================================
+# LIMITES POR TENANT (auth_enabled: false = tenant global)
+# =============================================================================
+limits_config:
+  # ----- INGESTION -----
+  # Tasa de ingesta: 32MB/s por tenant (suficiente para todos los servicios)
+  ingestion_rate_mb: 32
+  # Burst: permite picos de hasta 64MB en un instante
+  ingestion_burst_size_mb: 64
+  # Máximo de etiquetas únicas por stream — evitar cardinalidad explosiva
+  max_label_names_per_series: 30
+  # Máximo longitud de línea de log (64KB — logs de Spring Boot pueden ser grandes)
+  max_line_size: 65536
+  max_line_size_truncate: true    # Truncar en vez de rechazar líneas largas
+
+  # ----- RETENCIÓN -----
+  # 2160 horas = 90 días — compliance médico
+  # IMPORTANTE: el compactor debe tener retention_enabled: true
+  retention_period: 2160h
+
+  # ----- QUERIES -----
+  # Máximo rango de tiempo para una query
+  max_query_lookback: 2160h       # Igual que retención
+  max_query_range: 720h           # Máximo 30 días por query
+  max_query_parallelism: 4        # Paralelismo de queries
+  # Máximo de series únicas retornadas
+  max_entries_limit_per_query: 50000
+  # Timeout de query
+  query_timeout: 5m
+
+  # ----- STREAMS -----
+  # Máximo de streams activos (contenedores * labels únicos)
+  max_streams_per_user: 5000
+  max_global_streams_per_user: 5000
+
+  # ----- COMPACTACIÓN -----
+  # Retención de splits de índice (alineada con retención global)
+  split_queries_by_interval: 24h
+
+# =============================================================================
+# COMPACTOR — Responsable de retención y compactación de índices
+# Sin compactor habilitado, la retención NO se aplica aunque esté configurada
+# =============================================================================
+compactor:
+  # Directorio de trabajo del compactor
+  working_directory: /loki/compactor
+  # HABILITAR retención — crítico para que los 90 días se apliquen
+  retention_enabled: true
+  # Cada cuánto ejecutar compactación
+  compaction_interval: 1h
+  # Cada cuánto aplicar retención (después de compactar)
+  apply_retention_interval: 1h
+  # Eliminar streams vacíos tras compactación
+  delete_request_cancel_period: 24h
+  deletion_mode: 'filter-and-delete'  # Modo de eliminación más seguro
+
+# =============================================================================
+# STORAGE CONFIG — Referencia al filesystem
+# =============================================================================
+storage_config:
+  tsdb_shipper:
+    # Directorio de índices TSDB activos
+    active_index_directory: /loki/index
+    # Cache de índices para queries rápidas
+    cache_location: /loki/index_cache
+    cache_ttl: 24h
+  filesystem:
+    directory: /loki/chunks
+
+# =============================================================================
+# CHUNK STORE CONFIG
+# =============================================================================
+chunk_store_config:
+  # Chunks más antiguos que esto son candidatos para compactación
+  chunk_cache_config:
+    embedded_cache:
+      enabled: true
+      max_size_mb: 256           # Cache de chunks en memoria para queries
+
+# =============================================================================
+# TABLE MANAGER (heredado, requerido para compatibilidad)
+# =============================================================================
+table_manager:
+  retention_deletes_enabled: false   # La retención la maneja el compactor en Loki 3.x
+  retention_period: 0s
+
+# =============================================================================
+# FRONTEND
+# =============================================================================
+frontend:
+  max_outstanding_per_tenant: 256
+  compress_responses: true          # Comprimir respuestas HTTP para reducir ancho de banda
+
+# =============================================================================
+# QUERIER
+# =============================================================================
+querier:
+  max_concurrent: 4
+  engine:
+    timeout: 5m
+
+# =============================================================================
+# ANALYTICS — Deshabilitado para privacidad (datos médicos)
+# =============================================================================
+analytics:
+  reporting_enabled: false

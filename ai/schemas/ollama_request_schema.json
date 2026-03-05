@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bariatric-platform/schemas/ollama-request/v1.0.0",
+  "title": "OllamaRequest",
+  "description": "Schema for requests sent from the Java backend to the local Ollama API endpoint. All patient data in the 'prompt' field MUST be anonymized by PatientContextAnonymizer before this object is constructed.",
+  "type": "object",
+  "required": [
+    "model",
+    "stream",
+    "system",
+    "prompt",
+    "options",
+    "metadata"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "model": {
+      "type": "string",
+      "description": "Ollama model tag to use for inference. Must be an exact tag present in the local Ollama instance.",
+      "enum": [
+        "llama3:8b-instruct",
+        "llama3:8b-instruct-q4_K_M",
+        "llama3:8b-instruct-q5_K_M",
+        "llama3:70b-instruct"
+      ],
+      "default": "llama3:8b-instruct",
+      "examples": ["llama3:8b-instruct"]
+    },
+    "stream": {
+      "type": "boolean",
+      "description": "MUST always be false in clinical contexts. Streaming responses cannot be safely validated before clinical use.",
+      "const": false
+    },
+    "system": {
+      "type": "string",
+      "description": "The full system prompt defining the AI role, analysis rules, and output format constraints. Selected from /ai/prompts/ based on evaluation_type.",
+      "minLength": 100,
+      "maxLength": 8192
+    },
+    "prompt": {
+      "type": "string",
+      "description": "The anonymized patient clinical context as a JSON string. SECURITY: This field must have passed PatientContextAnonymizer validation and anonymization_verified must be true in the corresponding metadata before this is populated.",
+      "minLength": 10,
+      "maxLength": 4096
+    },
+    "options": {
+      "type": "object",
+      "description": "Ollama generation parameters. Clinical decisions require low temperature to minimize hallucination.",
+      "required": ["temperature", "top_p", "num_predict", "repeat_penalty"],
+      "additionalProperties": false,
+      "properties": {
+        "temperature": {
+          "type": "number",
+          "description": "Sampling temperature. MUST be <= 0.2 for clinical decisions. 0.1 is the standard clinical setting.",
+          "minimum": 0.0,
+          "maximum": 0.2,
+          "default": 0.1,
+          "examples": [0.1]
+        },
+        "top_p": {
+          "type": "number",
+          "description": "Nucleus sampling probability. Standard value for clinical use.",
+          "minimum": 0.1,
+          "maximum": 1.0,
+          "default": 0.9,
+          "examples": [0.9]
+        },
+        "num_predict": {
+          "type": "integer",
+          "description": "Maximum number of tokens to generate. 1024 is sufficient for structured JSON responses.",
+          "minimum": 256,
+          "maximum": 2048,
+          "default": 1024,
+          "examples": [1024]
+        },
+        "repeat_penalty": {
+          "type": "number",
+          "description": "Penalty for repeated tokens. Reduces circular reasoning patterns in clinical text.",
+          "minimum": 1.0,
+          "maximum": 1.5,
+          "default": 1.1,
+          "examples": [1.1]
+        },
+        "seed": {
+          "type": "integer",
+          "description": "Optional random seed for reproducibility in audit scenarios. Not set in production inference.",
+          "minimum": 0
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Non-clinical metadata for audit, routing, and compliance tracking. This object is NOT sent to Ollama; it is used by the Java layer for audit logging and is stored in IaRecommendation.",
+      "required": [
+        "session_token",
+        "evaluation_type",
+        "timestamp_utc",
+        "anonymization_verified",
+        "patient_token",
+        "tenant_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "session_token": {
+          "type": "string",
+          "description": "UUID v4 identifying this specific inference request. Used to correlate pre- and post-inference audit records.",
+          "format": "uuid",
+          "examples": ["550e8400-e29b-41d4-a716-446655440000"]
+        },
+        "evaluation_type": {
+          "type": "string",
+          "description": "The clinical classification type of this evaluation, matching ClinicalClassification enum values.",
+          "enum": [
+            "SURGICAL_CANDIDACY",
+            "POSTOP_RISK_DETECTION",
+            "DROPOUT_RISK",
+            "CLINICAL_SUMMARY",
+            "GAMIFICATION_GOALS"
+          ]
+        },
+        "timestamp_utc": {
+          "type": "string",
+          "description": "ISO 8601 UTC timestamp when the request was created by the Java backend.",
+          "format": "date-time",
+          "examples": ["2026-02-20T14:30:00Z"]
+        },
+        "anonymization_verified": {
+          "type": "boolean",
+          "description": "COMPLIANCE CRITICAL: Must be true only when PatientContextAnonymizer has completed and verified all anonymization transformations. The Java layer must reject requests where this is false.",
+          "const": true
+        },
+        "patient_token": {
+          "type": "string",
+          "description": "The anonymized patient token (PACIENTE_XXXXXXXX format). Not the real patient ID. Used for audit correlation only.",
+          "pattern": "^PACIENTE_[A-F0-9]{8}$",
+          "examples": ["PACIENTE_A3F2C891"]
+        },
+        "tenant_id": {
+          "type": "string",
+          "description": "UUID of the clinical center (tenant) for multi-tenant audit isolation.",
+          "format": "uuid"
+        },
+        "doctor_id": {
+          "type": "string",
+          "description": "UUID of the doctor who initiated this evaluation request.",
+          "format": "uuid"
+        },
+        "prompt_hash": {
+          "type": "string",
+          "description": "SHA-256 hash of the system + prompt content before sending. Used for audit deduplication and integrity verification.",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "ollama_model_requested": {
+          "type": "string",
+          "description": "The model tag requested, redundant with 'model' field but preserved here for audit independence.",
+          "examples": ["llama3:8b-instruct"]
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "model": "llama3:8b-instruct",
+      "stream": false,
+      "system": "[FULL SYSTEM PROMPT FROM /ai/prompts/fase1/01_candidatura_evaluacion.md]",
+      "prompt": "{\"token_paciente\":\"PACIENTE_A3F2C891\",\"imc_actual\":42.3,\"peso_kg\":118.0,\"talla_cm\":167.0,\"edad_anios\":45,\"sexo\":\"FEMENINO\",\"comorbilidades_activas\":[\"HYPERTENSION\",\"DIABETES_MELLITUS_TYPE2\"],\"primera_consulta_offset\":\"HACE_4_MESES\",\"intentos_previos_baja_peso\":3,\"estudios_completados\":[\"LABORATORIO_BASICO\",\"ECG\",\"EVALUACION_PSICOLOGICA\",\"EVALUACION_NUTRICIONAL\",\"EVALUACION_ANESTESICA\",\"ECOCARDIOGRAMA\"],\"distancia_centro\":\"10_30KM\",\"nivel_adherencia_observado\":\"ALTA\",\"notas_clinicas_relevantes\":\"Sin síntomas digestivos activos.\"}",
+      "options": {
+        "temperature": 0.1,
+        "top_p": 0.9,
+        "num_predict": 1024,
+        "repeat_penalty": 1.1
+      },
+      "metadata": {
+        "session_token": "550e8400-e29b-41d4-a716-446655440000",
+        "evaluation_type": "SURGICAL_CANDIDACY",
+        "timestamp_utc": "2026-02-20T14:30:00Z",
+        "anonymization_verified": true,
+        "patient_token": "PACIENTE_A3F2C891",
+        "tenant_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "doctor_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "prompt_hash": "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+      }
+    }
+  ]
+}

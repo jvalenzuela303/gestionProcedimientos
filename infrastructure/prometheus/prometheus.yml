@@ -1,0 +1,251 @@
+# =============================================================================
+# PROMETHEUS - Configuración Principal
+# Plataforma Bariátrica — SLA 99.9%
+# Última actualización: 2026-02-20
+# =============================================================================
+# Retención: 30 días en disco (configurada por flag en docker-compose.yml)
+# Evaluación de alertas cada 15s para cumplir SLA de detección < 1 min
+
+global:
+  scrape_interval: 15s          # Intervalo base de scraping
+  evaluation_interval: 15s      # Frecuencia de evaluación de reglas de alerta
+  scrape_timeout: 10s           # Timeout por scrape — evita bloqueos en targets lentos
+
+  # Labels externos identifican este cluster en Alertmanager y dashboards de Grafana
+  external_labels:
+    cluster: 'bariatrica-prod'
+    environment: '${ENVIRONMENT:-production}'
+    region: 'on-premise'
+
+# =============================================================================
+# ALERTMANAGER — Enrutamiento de alertas
+# =============================================================================
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 'alertmanager:9093'
+      # Timeout de envío de alerta — no bloquear evaluación si alertmanager está lento
+      timeout: 10s
+      # Reintentar envío de alertas si alertmanager no responde
+      api_version: v2
+
+# =============================================================================
+# ARCHIVOS DE REGLAS DE ALERTA
+# =============================================================================
+rule_files:
+  - 'rules/backend-alerts.yml'
+  - 'rules/postgres-alerts.yml'
+  - 'rules/redis-alerts.yml'
+  - 'rules/infrastructure-alerts.yml'
+  - 'rules/clinical-alerts.yml'
+
+# =============================================================================
+# SCRAPE CONFIGURATIONS
+# Cada job tiene métricas_path, intervalo y labels específicos.
+# Honor_labels: false garantiza que Prometheus sea autoritativo sobre los labels.
+# =============================================================================
+scrape_configs:
+
+  # ---------------------------------------------------------------------------
+  # 1. SPRING BOOT / BARIATRIC API
+  # Intervalo corto (10s) para detectar degradación de latencia dentro del SLA
+  # Micrometer expone métricas en /actuator/prometheus (configurado en app)
+  # ---------------------------------------------------------------------------
+  - job_name: 'bariatric-api'
+    scrape_interval: 10s        # Más frecuente que el global: SLA p99 < 300ms requiere detección rápida
+    scrape_timeout: 8s
+    metrics_path: '/actuator/prometheus'
+    # Descubrimiento estático — en esta arquitectura docker-compose de host único
+    # Nginx hace load balancing; prometheus scrape directo a cada instancia backend
+    static_configs:
+      - targets:
+          - 'bariatric-api:8080'
+        labels:
+          service: 'bariatric-api'
+          tier: 'application'
+    # Relabeling para añadir label de instancia limpio
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        regex: '([^:]+)(?::\d+)?'
+        replacement: '${1}'
+    # Métricas a ignorar para reducir cardinalidad (endpoints de actuator internos)
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'jvm_gc_pause_seconds_bucket'
+        target_label: __name__
+        action: keep
+      - source_labels: [uri]
+        regex: '/actuator.*'
+        action: drop
+
+  # ---------------------------------------------------------------------------
+  # 2. POSTGRESQL PRIMARY — postgres-exporter
+  # Puerto 9187 — exporter oficial de PostgreSQL
+  # Monitorea: conexiones, WAL, replication lag, bloat, deadlocks
+  # ---------------------------------------------------------------------------
+  - job_name: 'postgres-primary'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets:
+          - 'postgres-exporter:9187'
+        labels:
+          service: 'postgresql'
+          role: 'primary'
+          tier: 'data'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'postgres-primary'
+
+  # ---------------------------------------------------------------------------
+  # 3. POSTGRESQL REPLICA — exporter en puerto diferente
+  # Monitorea replication lag específicamente — alerta si > 30s (WAR) / 300s (CRIT)
+  # ---------------------------------------------------------------------------
+  - job_name: 'postgres-replica'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets:
+          - 'postgres-exporter-replica:9188'
+        labels:
+          service: 'postgresql'
+          role: 'replica'
+          tier: 'data'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'postgres-replica'
+
+  # ---------------------------------------------------------------------------
+  # 4. REDIS — redis-exporter
+  # Puerto 9121 — métricas de memoria, comandos, keyspace, conectados
+  # ---------------------------------------------------------------------------
+  - job_name: 'redis'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets:
+          - 'redis-exporter:9121'
+        labels:
+          service: 'redis'
+          role: 'master'
+          tier: 'cache'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'redis-master'
+
+  # ---------------------------------------------------------------------------
+  # 5. NODE EXPORTER — métricas del host Linux
+  # CPU, memoria, disco, red, syscalls — esencial para alertas de infraestructura
+  # ---------------------------------------------------------------------------
+  - job_name: 'node-exporter'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets:
+          - 'node-exporter:9100'
+        labels:
+          service: 'node-exporter'
+          tier: 'infrastructure'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'bariatrica-host'
+
+  # ---------------------------------------------------------------------------
+  # 6. NGINX EXPORTER — métricas de tráfico HTTP entrante
+  # Requiere stub_status habilitado en nginx (configurado en nginx.conf)
+  # Puerto 9113 — activo connections, requests/s, accepts, handled
+  # ---------------------------------------------------------------------------
+  - job_name: 'nginx-exporter'
+    scrape_interval: 15s
+    scrape_timeout: 8s
+    static_configs:
+      - targets:
+          - 'nginx-exporter:9113'
+        labels:
+          service: 'nginx'
+          tier: 'proxy'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'nginx-lb'
+
+  # ---------------------------------------------------------------------------
+  # 7. OLLAMA — métricas de inferencia IA
+  # Si el endpoint /metrics no está disponible (versión sin soporte nativo),
+  # honor_timestamps evita errores de staleness. El scrape fallará silenciosamente
+  # si Ollama no expone /metrics — Ollama es degradación graceful (no CRITICAL).
+  # ---------------------------------------------------------------------------
+  - job_name: 'ollama'
+    scrape_interval: 30s        # Scrape más lento — inferencia IA no requiere alta frecuencia
+    scrape_timeout: 15s
+    metrics_path: '/metrics'
+    static_configs:
+      - targets:
+          - 'ollama:11434'
+        labels:
+          service: 'ollama'
+          tier: 'ai'
+    # Si Ollama no responde en /metrics, ignorar (degradación graceful)
+    honor_timestamps: true
+    relabel_configs:
+      - target_label: instance
+        replacement: 'ollama-llama3'
+
+  # ---------------------------------------------------------------------------
+  # 8. PGBOUNCER — connection pooler metrics
+  # Puerto 9127 — conexiones en pool, espera, canceladas
+  # Esencial para detectar agotamiento del pool antes de que impacte a la API
+  # ---------------------------------------------------------------------------
+  - job_name: 'pgbouncer'
+    scrape_interval: 15s
+    scrape_timeout: 8s
+    static_configs:
+      - targets:
+          - 'pgbouncer-exporter:9127'
+        labels:
+          service: 'pgbouncer'
+          tier: 'data'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'pgbouncer'
+
+  # ---------------------------------------------------------------------------
+  # 9. PROMETHEUS SELF-MONITORING
+  # Monitorear el monitor — detecta si Prometheus está sobrecargado o atrasado
+  # ---------------------------------------------------------------------------
+  - job_name: 'prometheus'
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - 'localhost:9090'
+        labels:
+          service: 'prometheus'
+          tier: 'monitoring'
+    relabel_configs:
+      - target_label: instance
+        replacement: 'prometheus-server'
+
+  # ---------------------------------------------------------------------------
+  # 10. ALERTMANAGER SELF-MONITORING
+  # ---------------------------------------------------------------------------
+  - job_name: 'alertmanager'
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - 'alertmanager:9093'
+        labels:
+          service: 'alertmanager'
+          tier: 'monitoring'
+
+  # ---------------------------------------------------------------------------
+  # 11. GRAFANA SELF-MONITORING
+  # ---------------------------------------------------------------------------
+  - job_name: 'grafana'
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - 'grafana:3000'
+        labels:
+          service: 'grafana'
+          tier: 'monitoring'

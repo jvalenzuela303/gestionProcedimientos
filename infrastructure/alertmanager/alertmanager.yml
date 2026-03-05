@@ -1,0 +1,337 @@
+# =============================================================================
+# ALERTMANAGER — Enrutamiento y Notificaciones de Alertas
+# Plataforma Bariátrica — SLA 99.9%
+# =============================================================================
+# Estrategia de enrutamiento:
+#   CRITICAL         → PagerDuty (inmediato) + Slack #alerts-critical
+#   WARNING          → Slack #alerts-warning (agrupado, espera 5min)
+#   clinical=true    → Email coordinador clínico + canal clínico
+#   security         → Slack #security-alerts + Email equipo seguridad
+#
+# Inhibiciones:
+#   Si BackendApiDown → inhibir alertas de latencia del backend
+#   Si PostgresPrimaryDown → inhibir alertas de replication lag
+
+global:
+  # Tiempo de espera antes de re-enviar una alerta que sigue activa
+  resolve_timeout: 5m
+
+  # -----------------------------------------------------------------------
+  # SMTP para notificaciones de email
+  # Usamos variables de entorno para no hardcodear credenciales
+  # -----------------------------------------------------------------------
+  smtp_smarthost: '${SMTP_HOST:-smtp.gmail.com}:587'
+  smtp_from: '${SMTP_FROM:-alertmanager@bariatrica.local}'
+  smtp_auth_username: '${SMTP_USERNAME}'    # REQUIRED: inject secret
+  smtp_auth_password: '${SMTP_PASSWORD}'    # REQUIRED: inject secret
+  smtp_require_tls: true
+
+  # -----------------------------------------------------------------------
+  # Slack webhook global (URL del workspace)
+  # -----------------------------------------------------------------------
+  slack_api_url: '${SLACK_WEBHOOK_URL}'     # REQUIRED: inject secret
+
+  # -----------------------------------------------------------------------
+  # PagerDuty integration key
+  # -----------------------------------------------------------------------
+  pagerduty_url: 'https://events.pagerduty.com/v2/enqueue'
+
+# =============================================================================
+# PLANTILLAS DE NOTIFICACIÓN
+# =============================================================================
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+# =============================================================================
+# ÁRBOL DE ENRUTAMIENTO
+# El árbol evalúa de arriba a abajo, aplica el primer match
+# continue: true permite que una alerta coincida con múltiples rutas
+# =============================================================================
+route:
+  # Ruta raíz — aplica a todas las alertas que no coincidan con rutas hijas
+  receiver: 'slack-warning'
+  group_by: ['alertname', 'cluster', 'service']
+  group_wait: 30s          # Esperar 30s para agrupar alertas del mismo grupo
+  group_interval: 5m       # Re-notificar si el grupo cambia después de 5min
+  repeat_interval: 4h      # Re-notificar alertas WARNING cada 4 horas
+
+  routes:
+    # -------------------------------------------------------------------------
+    # 1. ALERTAS CRÍTICAS — PagerDuty + Slack inmediato
+    # Cualquier alerta con severity=critical se enruta aquí primero
+    # -------------------------------------------------------------------------
+    - match:
+        severity: critical
+      receiver: 'critical-pagerduty-and-slack'
+      group_by: ['alertname', 'cluster', 'service']
+      group_wait: 10s        # Alertas críticas: mínima espera
+      group_interval: 1m
+      repeat_interval: 1h    # Re-notificar CRITICAL cada hora si sigue activo
+      continue: false         # No continuar a otras rutas para CRITICAL
+
+    # -------------------------------------------------------------------------
+    # 2. ALERTAS CLÍNICAS — Email coordinador + Slack clínico
+    # Se evalúan antes de WARNING genérico para garantizar routing clínico
+    # continue: true permite que CRITICAL clínicas también vayan a PagerDuty
+    # -------------------------------------------------------------------------
+    - match:
+        clinical: 'true'
+      receiver: 'clinical-coordinator'
+      group_by: ['alertname', 'service']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 2h    # Alertas clínicas: repeat más frecuente (2h)
+      continue: true          # Continuar para que también aplique la ruta CRITICAL si corresponde
+
+    # -------------------------------------------------------------------------
+    # 3. ALERTAS DE SEGURIDAD — Canal dedicado
+    # -------------------------------------------------------------------------
+    - match:
+        team: security
+      receiver: 'security-alerts'
+      group_by: ['alertname']
+      group_wait: 10s
+      group_interval: 5m
+      repeat_interval: 30m   # Alertas de seguridad: repeat cada 30min
+      continue: false
+
+    # -------------------------------------------------------------------------
+    # 4. ALERTAS DE BASE DE DATOS — Canal DBA
+    # -------------------------------------------------------------------------
+    - match:
+        team: dba
+      receiver: 'dba-alerts'
+      group_by: ['alertname', 'instance']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 2h
+      continue: true          # También enviar a ruta genérica para visibilidad
+
+    # -------------------------------------------------------------------------
+    # 5. ALERTAS WARNING — Agrupadas en Slack
+    # -------------------------------------------------------------------------
+    - match:
+        severity: warning
+      receiver: 'slack-warning'
+      group_by: ['alertname', 'cluster', 'team']
+      group_wait: 5m         # Agrupar warnings por 5 minutos
+      group_interval: 10m
+      repeat_interval: 4h
+
+# =============================================================================
+# INHIBICIONES
+# Suprimir alertas "síntoma" cuando ya se alertó la causa raíz
+# Evita spam cuando un servicio caído genera cascada de alertas derivadas
+# =============================================================================
+inhibit_rules:
+
+  # -------------------------------------------------------------------------
+  # Si la API está completamente caída, inhibir alertas de latencia
+  # No tiene sentido alertar por p99 alto cuando el servicio no responde
+  # -------------------------------------------------------------------------
+  - source_match:
+      alertname: 'BackendApiDown'
+      severity: 'critical'
+    target_match_re:
+      alertname: 'HighApiLatency.*|HighErrorRate|HikariCPPoolExhausted'
+    equal: ['cluster']
+
+  # -------------------------------------------------------------------------
+  # Si el primary PostgreSQL está caído, inhibir alertas de replication lag
+  # El lag infinito es consecuencia del primary caído, no una alerta separada
+  # -------------------------------------------------------------------------
+  - source_match:
+      alertname: 'PostgresPrimaryDown'
+      severity: 'critical'
+    target_match_re:
+      alertname: 'PostgresReplicationLag.*'
+    equal: ['cluster']
+
+  # -------------------------------------------------------------------------
+  # Si el host tiene CPU crítica, inhibir alertas de latencia de app
+  # La latencia es consecuencia de la saturación del host
+  # -------------------------------------------------------------------------
+  - source_match:
+      alertname: 'HighCpuUsageCritical'
+    target_match_re:
+      alertname: 'HighApiLatency.*'
+    equal: ['instance']
+
+  # -------------------------------------------------------------------------
+  # Si Redis Master está caído, inhibir alertas de memoria/conexiones Redis
+  # -------------------------------------------------------------------------
+  - source_match:
+      alertname: 'RedisMasterDown'
+    target_match_re:
+      alertname: 'Redis.*'
+    equal: ['cluster']
+
+  # -------------------------------------------------------------------------
+  # WARNING inhibido por CRITICAL del mismo alertname
+  # Evita doble notificación cuando una alerta escala
+  # -------------------------------------------------------------------------
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['alertname', 'instance']
+
+# =============================================================================
+# RECEIVERS — Destinos de notificación
+# =============================================================================
+receivers:
+
+  # ---------------------------------------------------------------------------
+  # CRÍTICO: PagerDuty (on-call inmediato) + Slack #alerts-critical
+  # ---------------------------------------------------------------------------
+  - name: 'critical-pagerduty-and-slack'
+    pagerduty_configs:
+      - service_key: '${PAGERDUTY_SERVICE_KEY}'   # REQUIRED: inject secret
+        description: '{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}'
+        severity: 'critical'
+        details:
+          cluster: '{{ .GroupLabels.cluster }}'
+          service: '{{ .GroupLabels.service }}'
+          environment: '{{ .CommonLabels.environment }}'
+          runbook: '{{ range .Alerts }}{{ .Labels.runbook }}{{ end }}'
+        # Links a herramientas de diagnóstico
+        links:
+          - href: 'https://grafana.bariatrica.local'
+            text: 'Grafana Dashboard'
+          - href: '{{ range .Alerts }}{{ .Labels.runbook }}{{ end }}'
+            text: 'Runbook'
+
+    slack_configs:
+      - channel: '#alerts-critical'
+        # Enviar a canal crítico con mención @channel para despertar a todos
+        username: 'AlertManager - CRITICO'
+        icon_emoji: ':rotating_light:'
+        title: '[CRITICO] {{ .GroupLabels.alertname }}'
+        text: >-
+          *Alertas activas:* {{ .Alerts | len }}
+
+          {{ range .Alerts -}}
+          *Alerta:* {{ .Annotations.summary }}
+          *Descripcion:* {{ .Annotations.description }}
+          *Severidad:* {{ .Labels.severity | toUpper }}
+          *Servicio:* {{ .Labels.service }}
+          *Inicio:* {{ .StartsAt.Format "2006-01-02 15:04:05 MST" }}
+          *Runbook:* {{ .Labels.runbook }}
+          ---
+          {{ end }}
+        # Color rojo para alertas críticas
+        color: '#FF0000'
+        send_resolved: true
+
+  # ---------------------------------------------------------------------------
+  # WARNING: Solo Slack #alerts-warning, agrupado
+  # ---------------------------------------------------------------------------
+  - name: 'slack-warning'
+    slack_configs:
+      - channel: '#alerts-warning'
+        username: 'AlertManager'
+        icon_emoji: ':warning:'
+        title: '[WARNING] {{ .GroupLabels.alertname }} ({{ .Alerts | len }} alertas)'
+        text: >-
+          {{ range .Alerts -}}
+          *{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          Inicio: {{ .StartsAt.Format "2006-01-02 15:04:05 MST" }}
+          Runbook: {{ .Labels.runbook }}
+          ---
+          {{ end }}
+        color: '#FFA500'
+        send_resolved: true
+
+  # ---------------------------------------------------------------------------
+  # CLÍNICO: Email coordinador + Slack #clinical-alerts
+  # ---------------------------------------------------------------------------
+  - name: 'clinical-coordinator'
+    email_configs:
+      - to: '${CLINICAL_COORDINATOR_EMAIL}'      # REQUIRED: inject secret
+        send_resolved: true
+        headers:
+          Subject: '[BARIATRICA CLINICO] {{ .GroupLabels.alertname }} — Accion requerida'
+        html: |
+          <html>
+          <body>
+          <h2 style="color: #cc0000;">Alerta Clinica — Plataforma Bariatrica</h2>
+          <p><strong>Tipo:</strong> {{ .GroupLabels.alertname }}</p>
+          <p><strong>Hora:</strong> {{ .Alerts | len }} alerta(s) activa(s)</p>
+          <hr>
+          {{ range .Alerts }}
+          <div style="border: 1px solid #ddd; padding: 10px; margin: 10px 0;">
+            <p><strong>Resumen:</strong> {{ .Annotations.summary }}</p>
+            <p><strong>Descripcion:</strong> {{ .Annotations.description }}</p>
+            <p><strong>Severidad:</strong> {{ .Labels.severity }}</p>
+            <p><strong>Inicio:</strong> {{ .StartsAt.Format "2006-01-02 15:04:05 MST" }}</p>
+            {{ if .Labels.runbook }}<p><strong>Runbook:</strong> <a href="{{ .Labels.runbook }}">Ver procedimiento</a></p>{{ end }}
+          </div>
+          {{ end }}
+          <p><a href="https://grafana.bariatrica.local">Ver Grafana</a></p>
+          </body>
+          </html>
+
+    slack_configs:
+      - channel: '#clinical-alerts'
+        username: 'AlertManager - Clinico'
+        icon_emoji: ':hospital:'
+        title: '[CLINICO] {{ .GroupLabels.alertname }}'
+        text: >-
+          {{ range .Alerts -}}
+          *{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          ---
+          {{ end }}
+        color: '#0066cc'
+        send_resolved: true
+
+  # ---------------------------------------------------------------------------
+  # SEGURIDAD: Slack #security-alerts + Email equipo de seguridad
+  # ---------------------------------------------------------------------------
+  - name: 'security-alerts'
+    slack_configs:
+      - channel: '#security-alerts'
+        username: 'AlertManager - Seguridad'
+        icon_emoji: ':lock:'
+        title: '[SEGURIDAD] {{ .GroupLabels.alertname }}'
+        text: >-
+          {{ range .Alerts -}}
+          *{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          IP origen potencial: revisar logs de nginx
+          ---
+          {{ end }}
+        color: '#8B0000'
+        send_resolved: false   # No notificar resolución de alertas de seguridad
+
+    email_configs:
+      - to: '${SECURITY_TEAM_EMAIL}'            # REQUIRED: inject secret
+        send_resolved: false
+        headers:
+          Subject: '[SEGURIDAD] Alerta en Plataforma Bariatrica — {{ .GroupLabels.alertname }}'
+
+  # ---------------------------------------------------------------------------
+  # DBA: Slack #dba-alerts
+  # ---------------------------------------------------------------------------
+  - name: 'dba-alerts'
+    slack_configs:
+      - channel: '#dba-alerts'
+        username: 'AlertManager - DBA'
+        icon_emoji: ':database:'
+        title: '[DBA] {{ .GroupLabels.alertname }}'
+        text: >-
+          {{ range .Alerts -}}
+          *{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          Instancia: {{ .Labels.instance }}
+          Runbook: {{ .Labels.runbook }}
+          ---
+          {{ end }}
+        color: '#6600cc'
+        send_resolved: true
+
+  # ---------------------------------------------------------------------------
+  # NULL RECEIVER — para alertas que se quieren inhibir sin enviar a nadie
+  # ---------------------------------------------------------------------------
+  - name: 'null'

@@ -1,0 +1,257 @@
+{
+  "_comentario": "Ejemplo completo de predicción de abandono — Fase 3. Todos los datos son ficticios y anonimizados.",
+  "_version": "1.0.0",
+  "_fecha": "2026-02-20",
+
+  "paso_1_metricas_entrada_anonimizadas": {
+    "_descripcion": "Métricas de adherencia del paciente capturadas por el sistema y anonimizadas por PatientContextAnonymizer",
+    "patient_token": "PACIENTE_A3F7B2C1",
+    "mes_postoperatorio": 7,
+    "tipo_cirugia": "MANGA",
+    "dias_sin_control": 52,
+    "porcentaje_cumplimiento": 44.0,
+    "hitos_postop_completados": 2,
+    "hitos_postop_totales": 5,
+    "patron_inasistencia": "FRECUENTE",
+    "tendencia_peso": "REBOTE_LEVE",
+    "velocidad_perdida_peso_kg_mes": -0.5,
+    "dias_sin_abrir_app": 18,
+    "estado_psicologico": "LEVE_ALTERACION",
+    "distancia_centro": "30_60KM",
+    "soporte_social": "BAJO",
+    "comorbilidades_activas": ["DM2", "HTA"],
+    "evento_vital_reciente": false,
+    "notas_coordinador": "Paciente mencionó dificultades laborales en último contacto HACE_6_SEMANAS"
+  },
+
+  "paso_2_score_deterministico": {
+    "_descripcion": "Score calculado por DropoutRiskScoringService antes de invocar a la IA",
+    "total_score": 68,
+    "nivel_riesgo_determinado": "ALTO",
+    "desglose_factores": {
+      "dias_sin_control_52_dias": {
+        "regla": "dias_sin_control > 45",
+        "puntos": 25,
+        "activo": true
+      },
+      "porcentaje_cumplimiento_44": {
+        "regla": "porcentaje_cumplimiento < 50%",
+        "puntos": 20,
+        "activo": true
+      },
+      "patron_inasistencia_frecuente": {
+        "regla": "patron_inasistencia FRECUENTE",
+        "puntos": 10,
+        "activo": true
+      },
+      "tendencia_peso_rebote_leve": {
+        "regla": "tendencia REBOTE",
+        "puntos": 8,
+        "activo": true
+      },
+      "estado_psicologico_leve": {
+        "regla": "estado_psicologico LEVE_ALTERACION",
+        "puntos": 5,
+        "activo": true
+      },
+      "protector_cumplimiento_alto": {
+        "regla": "porcentaje_cumplimiento > 85% (-15 pts)",
+        "puntos": 0,
+        "activo": false
+      }
+    },
+    "supera_umbral_ai": true,
+    "motivo": "score 68 > umbral 30 → se invoca Ollama para enriquecimiento contextual"
+  },
+
+  "paso_3_request_a_ollama": {
+    "_descripcion": "Request completo enviado a Ollama por OllamaAdapter",
+    "model": "llama3:8b-instruct",
+    "stream": false,
+    "system": "[CONTENIDO DE ai/prompts/fase3/03_prediccion_abandono.md]",
+    "prompt": "{\"score_numerico_calculado\":68,\"nivel_riesgo_preliminar\":\"ALTO\",\"factores_contribuyentes\":[\"dias_sin_control > 45\",\"porcentaje_cumplimiento < 50%\",\"patron_inasistencia FRECUENTE\",\"tendencia REBOTE_LEVE\",\"estado_psicologico LEVE_ALTERACION\"],\"dias_sin_control\":52,\"porcentaje_cumplimiento\":44.0,\"patron_inasistencia\":\"FRECUENTE\",\"tendencia_peso\":\"REBOTE_LEVE\",\"velocidad_perdida_peso\":−0.5,\"dias_sin_abrir_app\":18,\"estado_psicologico\":\"LEVE_ALTERACION\",\"distancia_centro\":\"30_60KM\",\"soporte_social\":\"BAJO\",\"mes_postoperatorio\":7,\"tipo_cirugia\":\"MANGA\",\"comorbilidades_activas\":[\"DM2\",\"HTA\"],\"evento_vital_reciente\":false,\"notas_coordinador\":\"Paciente mencionó dificultades laborales en último contacto HACE_6_SEMANAS\"}",
+    "options": {
+      "temperature": 0.1,
+      "top_p": 0.9,
+      "num_predict": 1024,
+      "repeat_penalty": 1.1
+    },
+    "metadata": {
+      "session_token": "f8a3c901-2b7d-4e56-9f1a-c234d890e123",
+      "evaluation_type": "DROPOUT_RISK",
+      "timestamp_utc": "2026-02-20T14:32:11Z",
+      "anonymization_verified": true,
+      "anonymization_metadata": {
+        "anonymization_verified": true,
+        "patient_token": "PACIENTE_A3F7B2C1",
+        "session_token": "f8a3c901-2b7d-4e56-9f1a-c234d890e123",
+        "anonymized_fields": [
+          "patient_id", "nombre", "apellido", "dni", "fecha_nacimiento",
+          "domicilio", "telefono", "fecha_cirugia", "nombre_medico"
+        ],
+        "anonymization_timestamp_utc": "2026-02-20T14:32:10Z"
+      }
+    }
+  },
+
+  "paso_4_respuesta_ollama": {
+    "_descripcion": "Respuesta JSON completa retornada por Ollama (llama3:8b-instruct)",
+    "_processing_time_ms": 8340,
+    "riesgo_abandono": "ALTO",
+    "score_final": 70,
+    "confidence_score": 0.78,
+    "factores_principales": [
+      {
+        "factor": "dias_sin_control",
+        "descripcion": "El paciente lleva 52 días sin asistir a un control médico, superando el umbral de 45 días que marca riesgo significativo. En el mes 7 postoperatorio, los controles son críticos para monitorear la evolución del rebote de peso y las comorbilidades activas.",
+        "peso_relativo": "ALTO",
+        "es_atenuable": true
+      },
+      {
+        "factor": "porcentaje_cumplimiento_44",
+        "descripcion": "Con solo el 44% de los controles completados, el paciente ha completado menos de la mitad de los hitos programados. Este nivel de adherencia en el mes 7 postoperatorio es preocupante, especialmente con comorbilidades activas como DM2 e HTA.",
+        "peso_relativo": "ALTO",
+        "es_atenuable": true
+      },
+      {
+        "factor": "tendencia_rebote_peso",
+        "descripcion": "La presencia de rebote leve de peso en el mes 7 postoperatorio es una señal de alerta temprana. Combinada con la disminución de controles, sugiere que los comportamientos aprendidos en la etapa inicial pueden estar debilitándose.",
+        "peso_relativo": "MEDIO",
+        "es_atenuable": true
+      },
+      {
+        "factor": "soporte_social_bajo",
+        "descripcion": "La red de apoyo social limitada es un factor agravante consistente en la literatura de adherencia bariátrica. Sin soporte del entorno cercano, los momentos de dificultad tienen mayor probabilidad de derivar en abandono.",
+        "peso_relativo": "MEDIO",
+        "es_atenuable": false
+      },
+      {
+        "factor": "distancia_centro_atenuante",
+        "descripcion": "La distancia de 30-60 km al centro puede ser un factor logístico que contribuye a las inasistencias. Esto es parcialmente atenuable mediante teleconsulta o derivación a un centro más cercano para algunos controles.",
+        "peso_relativo": "BAJO",
+        "es_atenuable": true
+      }
+    ],
+    "contexto_interpretativo": "El perfil de este paciente en el mes 7 postoperatorio de manga gástrica presenta una convergencia de factores de riesgo moderados que, en conjunto, configuran un riesgo ALTO de abandono. La combinación de inasistencias frecuentes, bajo cumplimiento, rebote de peso incipiente y soporte social limitado sugiere un patrón de desenganche progresivo del programa. La nota del coordinador sobre dificultades laborales hace 6 semanas puede ser un factor contextual subyacente que no se refleja completamente en los indicadores cuantitativos. Es importante no interpretar este patrón como falta de motivación, sino posiblemente como una respuesta adaptativa a barreras externas que el paciente puede estar manejando solo. La distancia al centro añade una carga logística real que, sumada a las dificultades laborales, hace que la adherencia resulte más costosa para este paciente que para uno en condiciones similares pero sin estas barreras.",
+    "estrategia_retencion": {
+      "nivel": "ALTO",
+      "justificacion": "El riesgo ALTO con factores potencialmente atenuables (distancia, barreras laborales) justifica una intervención intensiva pero con enfoque en resolución de barreras prácticas, no solo en motivación abstracta.",
+      "acciones_inmediatas": [
+        {
+          "accion": "El médico tratante debe llamar al paciente en las próximas 24-48 horas para comprender las barreras específicas actuales",
+          "responsable": "medico",
+          "plazo": "48h"
+        },
+        {
+          "accion": "Evaluar posibilidad de teleconsulta para el próximo control, considerando la distancia y las dificultades laborales reportadas",
+          "responsable": "coordinador",
+          "plazo": "48h"
+        },
+        {
+          "accion": "Derivar a evaluación psicológica dentro de los próximos 7 días, con énfasis en estrategias de manejo de barreras externas",
+          "responsable": "coordinador",
+          "plazo": "72h"
+        }
+      ],
+      "acciones_corto_plazo": [
+        {
+          "accion": "Diseñar un esquema de controles flexibles (horarios ampliados, teleconsulta mensual) que reduzca el costo logístico del seguimiento",
+          "responsable": "coordinador",
+          "plazo": "1_mes"
+        },
+        {
+          "accion": "Revisar evolución de DM2 e HTA dado el rebote de peso incipiente; solicitar laboratorio de control si no fue realizado recientemente",
+          "responsable": "medico",
+          "plazo": "1_mes"
+        },
+        {
+          "accion": "Activar soporte grupal o comunidad de pares dentro de la plataforma para compensar la falta de red social de apoyo",
+          "responsable": "sistema_automatico",
+          "plazo": "1_mes"
+        }
+      ],
+      "mensaje_motivacional": "Sabemos que el camino no siempre es fácil, y que a veces la vida pone barreras en el medio. Lo que lograste hasta acá es real y vale mucho. Queremos escucharte y encontrar juntos la manera de que el programa se adapte a tu realidad. Contactanos cuando puedas: estamos acá."
+    },
+    "requiere_intervencion_humana": true,
+    "tipo_intervencion_sugerida": "medico",
+    "urgencia_intervencion": "URGENTE",
+    "alertas_adicionales": [
+      "Revisar impacto del rebote de peso sobre control glucémico en paciente con DM2 activa",
+      "Las dificultades laborales reportadas hace 6 semanas pueden ser un factor contextual subyacente no capturado en los indicadores cuantitativos"
+    ],
+    "limitaciones_analisis": [
+      "No hay datos de laboratorio reciente disponibles para este período; el análisis de comorbilidades se basa en diagnósticos previos",
+      "El campo notas_coordinador es parcial (solo referencia a dificultades laborales); podría haber contexto adicional relevante no capturado"
+    ]
+  },
+
+  "paso_5_decision_motor_hibrido": {
+    "_descripcion": "Decisión final del HybridDecisionEngine/DropoutRiskPredictor después de combinar score determinístico + IA",
+    "session_token": "f8a3c901-2b7d-4e56-9f1a-c234d890e123",
+    "patient_token": "PACIENTE_A3F7B2C1",
+    "risk_level_final": "ALTO",
+    "score_deterministico": 68,
+    "score_ai_reportado": 70,
+    "diferencia_score": 2,
+    "diferencia_dentro_umbral": true,
+    "confidence_score_final": 0.78,
+    "ai_enhanced": true,
+    "requires_human_intervention": true,
+    "human_intervention_type": "medico",
+    "processing_time_ms": 9120,
+    "alertas": [
+      "ALERTA_ALTA: paciente en riesgo alto de abandono — derivar a psicólogo",
+      "Revisar impacto del rebote de peso sobre control glucémico en paciente con DM2 activa"
+    ]
+  },
+
+  "paso_6_estrategia_retencion_seleccionada": {
+    "_descripcion": "Estrategia final seleccionada por RetentionStrategyEngine para nivel ALTO",
+    "risk_level": "ALTO",
+    "plan_description": "Intervención intensiva multidisciplinaria con foco en soporte psicológico y reenganche médico. Seguimiento semanal hasta reducir el riesgo a MEDIO o BAJO.",
+    "primary_responsible": "medico",
+    "requires_human_contact": true,
+    "max_response_time_hours": 24,
+    "immediate_actions": [
+      {
+        "accion": "Médico tratante debe llamar personalmente al paciente en las próximas 24-48 horas",
+        "responsable": "medico",
+        "plazo": "24h"
+      },
+      {
+        "accion": "Agendar evaluación psicológica urgente (plazo máximo 7 días)",
+        "responsable": "coordinador",
+        "plazo": "24h"
+      },
+      {
+        "accion": "Documentar en historia clínica el riesgo ALTO y las acciones tomadas",
+        "responsable": "coordinador",
+        "plazo": "24h"
+      },
+      {
+        "accion": "[IA] Evaluar posibilidad de teleconsulta para el próximo control, considerando la distancia y las dificultades laborales reportadas",
+        "responsable": "coordinador",
+        "plazo": "48h"
+      }
+    ],
+    "short_term_actions": [
+      {
+        "accion": "Realizar seguimiento semanal por psicólogo hasta estabilización del riesgo",
+        "responsable": "psicologo",
+        "plazo": "1_mes"
+      },
+      {
+        "accion": "[IA] Revisar evolución de DM2 e HTA dado el rebote de peso incipiente; solicitar laboratorio de control",
+        "responsable": "medico",
+        "plazo": "1_mes"
+      },
+      {
+        "accion": "Evaluar posibilidad de modalidad de control remoto (teleconsulta) si hay barreras logísticas",
+        "responsable": "coordinador",
+        "plazo": "1_mes"
+      }
+    ],
+    "escalation_condition": "Escalar a CRITICO si no hay respuesta en 48 horas, o si se detectan señales de crisis psicológica o de salud activa.",
+    "motivational_message": "Sabemos que el camino no siempre es fácil, y que a veces la vida pone barreras en el medio. Lo que lograste hasta acá es real y vale mucho. Queremos escucharte y encontrar juntos la manera de que el programa se adapte a tu realidad. Contactanos cuando puedas: estamos acá."
+  }
+}

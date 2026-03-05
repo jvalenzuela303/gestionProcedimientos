@@ -1,0 +1,255 @@
+# =============================================================================
+# ALERTAS POSTGRESQL — HA y Replicación
+# Plataforma Bariátrica — Datos clínicos críticos
+# =============================================================================
+# RPO objetivo: 1 hora (WAL archiving + pg_dump horario)
+# RTO objetivo: < 15 minutos (failover script)
+# Datos HIPAA-equivalent: cualquier pérdida de datos es inaceptable
+
+groups:
+  - name: postgres_availability
+    interval: 15s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # POSTGRESQL PRIMARY CAÍDO
+      # CRITICAL inmediato — sin primary, la API no puede escribir datos clínicos
+      # for: 30s — dar tiempo al health check del contenedor para confirmar
+      # -----------------------------------------------------------------------
+      - alert: PostgresPrimaryDown
+        expr: up{job="postgres-primary"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          team: dba
+          runbook: 'https://wiki.bariatrica.local/runbooks/postgres-failover'
+          page: 'true'
+        annotations:
+          summary: 'CRITICO — PostgreSQL Primary CAIDO'
+          description: >
+            El exporter de PostgreSQL Primary no responde. Posible caida del
+            contenedor postgres-primary. Verificar inmediatamente:
+            docker compose ps postgres-primary
+            docker compose logs postgres-primary
+            Si confirmado caido, ejecutar: /opt/bariatrica/scripts/failover-db.sh
+
+      # -----------------------------------------------------------------------
+      # POSTGRESQL REPLICA CAÍDA
+      # WARNING — el sistema funciona pero sin proteccion de replicacion
+      # -----------------------------------------------------------------------
+      - alert: PostgresReplicaDown
+        expr: up{job="postgres-replica"} == 0
+        for: 1m
+        labels:
+          severity: warning
+          team: dba
+          runbook: 'https://wiki.bariatrica.local/runbooks/postgres-replica'
+        annotations:
+          summary: 'PostgreSQL Replica no disponible'
+          description: >
+            El exporter de PostgreSQL Replica no responde. La replicacion
+            streaming puede estar interrumpida. Sin replica, el RPO aumenta
+            significativamente. Verificar: docker compose ps postgres-replica
+
+  # ---------------------------------------------------------------------------
+  - name: postgres_replication
+    interval: 15s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # REPLICATION LAG ALTO — WARNING
+      # > 30 segundos: posible problema de red o carga en replica
+      # Si el primary falla con 30s de lag, se pierden esos 30s de datos
+      # -----------------------------------------------------------------------
+      - alert: PostgresReplicationLagHigh
+        expr: >
+          pg_replication_lag{job="postgres-primary"} > 30
+        for: 2m
+        labels:
+          severity: warning
+          team: dba
+          runbook: 'https://wiki.bariatrica.local/runbooks/replication-lag'
+        annotations:
+          summary: 'Lag de replicacion PostgreSQL alto ({{ $value }}s)'
+          description: >
+            El lag de replicacion streaming es {{ $value | humanizeDuration }}.
+            Umbral WARNING: 30s. Si el primary falla ahora, se perderian
+            {{ $value }} segundos de datos clinicos (breach de RPO si > 3600s).
+            Revisar: red entre contenedores, carga en postgres-replica,
+            WAL sender status en primary.
+
+      # -----------------------------------------------------------------------
+      # REPLICATION LAG CRÍTICO
+      # > 300s (5 minutos) — situacion de emergencia de datos
+      # -----------------------------------------------------------------------
+      - alert: PostgresReplicationLagCritical
+        expr: >
+          pg_replication_lag{job="postgres-primary"} > 300
+        for: 1m
+        labels:
+          severity: critical
+          team: dba
+          page: 'true'
+          runbook: 'https://wiki.bariatrica.local/runbooks/replication-lag'
+        annotations:
+          summary: 'CRITICO — Lag de replicacion > 5 minutos'
+          description: >
+            El lag de replicacion es {{ $value | humanizeDuration }}.
+            RIESGO ALTO DE PERDIDA DE DATOS. La replica esta significativamente
+            atrasada. Investigar inmediatamente la salud del proceso WAL receiver
+            en postgres-replica.
+
+      # -----------------------------------------------------------------------
+      # WAL ARCHIVING FALLANDO
+      # Si el archiving falla, PITR no funciona — la unica forma de recuperar
+      # datos entre backups es la replicacion. Critico para compliance medico.
+      # -----------------------------------------------------------------------
+      - alert: PostgresWalArchivingFailed
+        expr: >
+          pg_stat_archiver_failed_count{job="postgres-primary"} > 0
+          and
+          (pg_stat_archiver_failed_count{job="postgres-primary"} - pg_stat_archiver_failed_count{job="postgres-primary"} offset 5m) > 0
+        for: 5m
+        labels:
+          severity: critical
+          team: dba
+          runbook: 'https://wiki.bariatrica.local/runbooks/wal-archiving'
+        annotations:
+          summary: 'CRITICO — WAL Archiving de PostgreSQL fallando'
+          description: >
+            El archiving de WAL ha fallado {{ $value }} veces.
+            Sin WAL archiving, PITR (Point-In-Time Recovery) no esta disponible.
+            Verificar: espacio en /opt/bariatrica/data/wal-archive,
+            permisos del directorio, y logs de PostgreSQL para detalles del error.
+
+      # -----------------------------------------------------------------------
+      # REPLICATION SLOT LAG EXCESIVO
+      # Los slots de replicacion retienen WAL — si el consumidor se cae,
+      # el disco del primary se llena. Monitorear separado del lag de tiempo.
+      # -----------------------------------------------------------------------
+      - alert: PostgresReplicationSlotLagHigh
+        expr: >
+          pg_replication_slots_pg_wal_lsn_diff{job="postgres-primary"} > 1073741824
+        for: 5m
+        labels:
+          severity: warning
+          team: dba
+        annotations:
+          summary: 'Replication slot acumulando WAL (>1GB)'
+          description: >
+            El slot de replicacion {{ $labels.slot_name }} tiene {{ $value | humanize1024 }}B
+            de WAL sin consumir. Si esto crece, el disco del primary se llenara.
+
+  # ---------------------------------------------------------------------------
+  - name: postgres_performance
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # CONEXIONES ACTIVAS ALTAS
+      # PgBouncer deberia limitar esto, pero si supera 80 hay un problema
+      # Max connections configurado en postgresql-primary.conf: 100
+      # -----------------------------------------------------------------------
+      - alert: PostgresConnectionsHigh
+        expr: >
+          pg_stat_activity_count{job="postgres-primary", state="active"} > 80
+        for: 3m
+        labels:
+          severity: warning
+          team: dba
+          runbook: 'https://wiki.bariatrica.local/runbooks/pg-connections'
+        annotations:
+          summary: 'Conexiones activas PostgreSQL altas ({{ $value }}/100)'
+          description: >
+            Hay {{ $value }} conexiones activas a PostgreSQL (maximo configurado: 100).
+            PgBouncer deberia estar limitando esto. Verificar configuracion de
+            PgBouncer y que la API no este creando conexiones directas bypaseando
+            el pooler.
+
+      # -----------------------------------------------------------------------
+      # DEADLOCKS DETECTADOS
+      # Cualquier deadlock en datos clinicos es preocupante
+      # -----------------------------------------------------------------------
+      - alert: PostgresDeadlocks
+        expr: >
+          rate(pg_stat_database_deadlocks{job="postgres-primary", datname="bariatrica_db"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/pg-deadlocks'
+        annotations:
+          summary: 'Deadlocks detectados en base de datos clinica'
+          description: >
+            Tasa de deadlocks: {{ $value | humanize }} deadlocks/s en bariatrica_db.
+            Los deadlocks pueden indicar problemas en el orden de bloqueo de
+            transacciones. Revisar logs de PostgreSQL para identificar las queries
+            involucradas.
+
+      # -----------------------------------------------------------------------
+      # QUERIES DE LARGA DURACIÓN
+      # > 300 segundos (5 minutos) — posible query bloqueante
+      # Puede bloquear autovacuum y otras operaciones
+      # -----------------------------------------------------------------------
+      - alert: PostgresLongRunningQueries
+        expr: >
+          pg_stat_activity_max_tx_duration{job="postgres-primary", state="active", datname="bariatrica_db"} > 300
+        for: 2m
+        labels:
+          severity: warning
+          team: backend
+          runbook: 'https://wiki.bariatrica.local/runbooks/long-queries'
+        annotations:
+          summary: 'Query de larga duracion en PostgreSQL (>5min)'
+          description: >
+            Hay queries activas con duracion mayor a {{ $value | humanizeDuration }}.
+            Queries largas pueden bloquear VACUUM y otros procesos.
+            Identificar: SELECT pid, query, state, now() - pg_stat_activity.query_start
+            FROM pg_stat_activity WHERE state != 'idle' AND query_start < NOW() - INTERVAL '5 min';
+
+      # -----------------------------------------------------------------------
+      # BLOAT DE TABLAS — espacio desperdiciado por filas muertas
+      # -----------------------------------------------------------------------
+      - alert: PostgresTableBloatHigh
+        expr: >
+          pg_stat_user_tables_n_dead_tup{job="postgres-primary", schemaname="public"}
+          /
+          (pg_stat_user_tables_n_live_tup{job="postgres-primary", schemaname="public"} + 1)
+          > 0.3
+        for: 30m
+        labels:
+          severity: warning
+          team: dba
+        annotations:
+          summary: 'Table bloat alto en {{ $labels.relname }} (>30% filas muertas)'
+          description: >
+            La tabla {{ $labels.relname }} tiene {{ $value | humanizePercentage }}
+            de filas muertas. Autovacuum puede no estar funcionando correctamente.
+            Ejecutar: VACUUM ANALYZE {{ $labels.relname }};
+
+  # ---------------------------------------------------------------------------
+  - name: postgres_disk
+    interval: 30s
+    rules:
+
+      # -----------------------------------------------------------------------
+      # TAMAÑO DE BASE DE DATOS CRECIENDO RÁPIDO
+      # Alerta de crecimiento anomalo — puede indicar data leak o bug
+      # -----------------------------------------------------------------------
+      - alert: PostgresDatabaseSizeGrowthHigh
+        expr: >
+          (
+            pg_database_size_bytes{job="postgres-primary", datname="bariatrica_db"}
+            -
+            pg_database_size_bytes{job="postgres-primary", datname="bariatrica_db"} offset 1h
+          ) > 1073741824
+        for: 5m
+        labels:
+          severity: warning
+          team: dba
+        annotations:
+          summary: 'Base de datos bariatrica crecio >1GB en 1 hora'
+          description: >
+            La base de datos bariatrica_db ha crecido {{ $value | humanize1024 }}B
+            en la ultima hora. Crecimiento anomalo puede indicar un bug de
+            insercion masiva o acumulacion de logs/auditoría.

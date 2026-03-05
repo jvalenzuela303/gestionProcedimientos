@@ -1,0 +1,254 @@
+{
+  "_comentario": "Ejemplo completo de resumen clínico ejecutivo generado para consulta de seguimiento — Fase 3. Datos ficticios y anonimizados.",
+  "_version": "1.0.0",
+  "_fecha": "2026-02-20",
+
+  "input_request_a_ollama": {
+    "_descripcion": "Datos de entrada enviados a Ollama (prompt 04_resumen_clinico.md) para generar el resumen ejecutivo pre-consulta",
+    "model": "llama3:8b-instruct",
+    "stream": false,
+    "options": {
+      "temperature": 0.1,
+      "top_p": 0.9,
+      "num_predict": 1024,
+      "repeat_penalty": 1.1
+    },
+    "metadata": {
+      "session_token": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "evaluation_type": "CLINICAL_SUMMARY",
+      "timestamp_utc": "2026-02-20T09:15:00Z",
+      "anonymization_verified": true
+    },
+    "patient_data_anonimizado": {
+      "token_paciente": "PACIENTE_D9E2F3A4",
+      "mes_postoperatorio_actual": 12,
+      "tipo_cirugia": "BYPASS",
+      "peso_inicial_kg": 118.0,
+      "peso_actual_kg": 87.5,
+      "peso_objetivo_kg": 78.0,
+      "imc_inicial": 42.3,
+      "imc_actual": 31.4,
+      "porcentaje_pepp": 72.8,
+      "comorbilidades_iniciales": ["DM2", "HTA", "apnea_sueno", "dislipidemia"],
+      "comorbilidades_actuales": ["dislipidemia"],
+      "medicacion_actual": ["estatina", "vitamina_B12_oral", "hierro_oral", "vitamina_D3"],
+      "estudios_completados": ["hemograma_6_meses", "perfil_lipidico_6_meses", "densitometria_osea_12_meses"],
+      "estudios_pendientes": ["hemograma_12_meses", "vitamina_B12_serica_12_meses", "perfil_lipidico_12_meses", "evaluacion_nutricional_12_meses"],
+      "alertas_activas": ["RULE_POSTOP_STUDY_001: estudios de laboratorio de 12 meses pendientes"],
+      "timeline_eventos": [
+        {
+          "tipo_evento": "CIRUGIA",
+          "offset_temporal": "HACE_12_MESES",
+          "descripcion": "Bypass gástrico en Y de Roux realizado sin incidencias intraoperatorias",
+          "resultado": "NORMAL",
+          "datos_relevantes": {
+            "duracion_cirugia_min": 95,
+            "tecnica": "laparoscópica",
+            "incidencias": "ninguna"
+          }
+        },
+        {
+          "tipo_evento": "CONTROL_POSTOP",
+          "offset_temporal": "HACE_11_MESES",
+          "descripcion": "Control al mes 1: tolerancia alimentaria progresiva, sin complicaciones",
+          "resultado": "NORMAL",
+          "datos_relevantes": {
+            "perdida_peso_kg": 8.0,
+            "tolerancia_dieta": "líquida-semisólida sin dificultad",
+            "observaciones": "buena adherencia inicial"
+          }
+        },
+        {
+          "tipo_evento": "LABORATORIO",
+          "offset_temporal": "HACE_9_MESES",
+          "descripcion": "Laboratorio al mes 3: hemograma, perfil metabólico, vitaminas",
+          "resultado": "ALTERADO",
+          "datos_relevantes": {
+            "hemoglobina": "NORMAL",
+            "vitamina_B12": "LIMITE_INFERIOR",
+            "vitamina_D3": "DEFICIENTE",
+            "accion_tomada": "se inició suplementación oral de vitamina D3 y B12"
+          }
+        },
+        {
+          "tipo_evento": "CONTROL_POSTOP",
+          "offset_temporal": "HACE_9_MESES",
+          "descripcion": "Control al mes 3: evolución favorable, DM2 en remisión documentada por glucemia e HbA1c dentro de rango normal sin medicación",
+          "resultado": "NORMAL",
+          "datos_relevantes": {
+            "perdida_peso_kg_acumulado": 18.0,
+            "pepp_parcial": 41.9,
+            "DM2_estado": "remision_documentada",
+            "HTA_estado": "remision_documentada",
+            "ajuste_medicacion": "se suspendió antihipertensivo y antidiabético oral"
+          }
+        },
+        {
+          "tipo_evento": "CONTROL_POSTOP",
+          "offset_temporal": "HACE_6_MESES",
+          "descripcion": "Control al mes 6: pérdida de peso sostenida, buena adherencia a controles",
+          "resultado": "NORMAL",
+          "datos_relevantes": {
+            "perdida_peso_kg_acumulado": 25.0,
+            "pepp_a_6_meses": 58.1,
+            "apnea_estado": "resuelta_clinicamente",
+            "observaciones": "paciente refiere buena calidad de vida, sin complicaciones"
+          }
+        },
+        {
+          "tipo_evento": "LABORATORIO",
+          "offset_temporal": "HACE_6_MESES",
+          "descripcion": "Laboratorio al mes 6: hemograma normal, perfil lipídico con dislipidemia leve persistente",
+          "resultado": "ALTERADO",
+          "datos_relevantes": {
+            "hemoglobina": "NORMAL",
+            "vitamina_B12": "NORMAL",
+            "colesterol_LDL": "LEVEMENTE_ELEVADO",
+            "accion_tomada": "se mantuvo estatina, refuerzo de hábitos alimentarios"
+          }
+        },
+        {
+          "tipo_evento": "CONTROL_POSTOP",
+          "offset_temporal": "HOY",
+          "descripcion": "Control al mes 12: evolución satisfactoria en general, PEPP 72.8%",
+          "resultado": "NORMAL",
+          "datos_relevantes": {
+            "perdida_peso_kg_acumulado": 30.5,
+            "pepp_actual": 72.8,
+            "estudios_pendientes": "laboratorio completo de 12 meses sin realizar",
+            "observaciones": "paciente refiere adherencia a dieta y actividad física moderada"
+          }
+        }
+      ]
+    }
+  },
+
+  "output_respuesta_ollama": {
+    "_descripcion": "Respuesta JSON generada por Ollama (llama3:8b-instruct) para el resumen clínico ejecutivo",
+    "_processing_time_ms": 7820,
+    "resumen_ejecutivo": "Paciente femenina en mes 12 postoperatorio de bypass gástrico con evolución favorable y sostenida. Ha logrado una pérdida de exceso de peso del 72.8%, con remisión documentada de DM2, HTA y apnea del sueño desde el tercer mes postoperatorio. La dislipidemia persiste bajo tratamiento farmacológico con control subóptimo. El punto de atención prioritario en esta consulta es la realización de los estudios obligatorios de laboratorio del mes 12, que incluyen hemograma, vitamina B12 sérica y perfil lipídico, los cuales se encuentran pendientes. El pronóstico es favorable con adecuada adherencia al programa.",
+    "evolucion_clinica": {
+      "tendencia_peso": "Pérdida de peso activa y sostenida a lo largo de los 12 meses. La curva de pérdida muestra una desaceleración esperable en la segunda mitad del año, coherente con la fisiología postoperatoria del bypass. Con un PEPP de 72.8% al año, el paciente supera el objetivo mínimo esperado (>50% PEPP al año) y se aproxima al objetivo ideal del programa.",
+      "porcentaje_pepp_actual": 72.8,
+      "interpretacion_pepp": "adecuado",
+      "cumplimiento_controles": "El paciente completó los controles de 1 mes, 3 meses, 6 meses y 12 meses (presente). Los estudios de laboratorio de mes 3 y mes 6 fueron realizados. Los estudios del mes 12 están pendientes, lo que representa un incumplimiento de protocolo que debe resolverse en esta consulta o en los próximos 7 días.",
+      "comorbilidades_resolutas": [
+        "DM2 — remisión documentada desde mes 3. Se suspendió antidiabético oral.",
+        "HTA — remisión documentada desde mes 3. Se suspendió antihipertensivo.",
+        "Apnea del sueño — resuelta clínicamente desde mes 6."
+      ],
+      "comorbilidades_nuevas_o_agravadas": [],
+      "complicaciones_relevantes": [
+        {
+          "descripcion": "Deficiencia de Vitamina D3 detectada en mes 3",
+          "offset_temporal": "HACE_9_MESES",
+          "estado_actual": "EN_SEGUIMIENTO",
+          "impacto_clinico": "BAJO"
+        },
+        {
+          "descripcion": "Vitamina B12 en límite inferior en mes 3, normalizada en mes 6 con suplementación",
+          "offset_temporal": "HACE_9_MESES",
+          "estado_actual": "EN_SEGUIMIENTO",
+          "impacto_clinico": "BAJO"
+        },
+        {
+          "descripcion": "Dislipidemia persistente con LDL levemente elevado bajo tratamiento con estatina",
+          "offset_temporal": "HACE_6_MESES",
+          "estado_actual": "EN_SEGUIMIENTO",
+          "impacto_clinico": "MODERADO"
+        }
+      ]
+    },
+    "puntos_atencion_prioritarios": [
+      {
+        "punto": "Estudios de laboratorio del mes 12 pendientes: hemograma, vitamina B12 sérica, perfil lipídico y evaluación nutricional",
+        "urgencia": "URGENTE",
+        "accion_sugerida": "Solicitar el laboratorio completo del mes 12 hoy en esta consulta o emitir orden para realización en los próximos 7 días",
+        "origen": "ESTUDIO_PENDIENTE"
+      },
+      {
+        "punto": "Dislipidemia persistente bajo tratamiento: evaluar respuesta a estatina con perfil lipídico actualizado",
+        "urgencia": "PRIORITARIO",
+        "accion_sugerida": "Revisar perfil lipídico del mes 12 cuando esté disponible. Considerar ajuste de dosis o derivación a endocrinología si LDL persiste elevado",
+        "origen": "LABORATORIO"
+      },
+      {
+        "punto": "Suplementación de vitamina B12 y D3: verificar niveles séricos en laboratorio del mes 12",
+        "urgencia": "PRIORITARIO",
+        "accion_sugerida": "Confirmar adherencia a suplementación oral y solicitar vitamina B12 sérica y 25-OH vitamina D en laboratorio del mes 12",
+        "origen": "CONTROL"
+      }
+    ],
+    "recomendaciones_proxima_consulta": [
+      {
+        "recomendacion": "Solicitar laboratorio completo de mes 12: hemograma, vitamina B12 sérica, 25-OH vitamina D, perfil lipídico completo, glucemia, HbA1c de control y ferritina",
+        "tipo": "SOLICITAR_ESTUDIO",
+        "prioridad": "ALTA"
+      },
+      {
+        "recomendacion": "Derivar a nutricionista para evaluación nutricional anual obligatoria del mes 12 y ajuste de plan alimentario para fase de mantenimiento",
+        "tipo": "DERIVACION",
+        "prioridad": "ALTA"
+      },
+      {
+        "recomendacion": "Programar control al mes 18 y discutir con el paciente las metas de mantenimiento de peso para el segundo año",
+        "tipo": "SEGUIMIENTO",
+        "prioridad": "MEDIA"
+      },
+      {
+        "recomendacion": "Reforzar importancia de actividad física progresiva para mantenimiento de peso y salud cardiovascular en el segundo año",
+        "tipo": "EDUCACION_PACIENTE",
+        "prioridad": "MEDIA"
+      }
+    ],
+    "studies_sugeridos_faltantes": [
+      {
+        "estudio": "Hemograma completo",
+        "justificacion": "Control obligatorio al año postoperatorio. Necesario para monitorear anemia ferropénica, común en bypass gástrico por reducción de absorción de hierro.",
+        "prioridad": "URGENTE",
+        "mes_protocolo": "12"
+      },
+      {
+        "estudio": "Vitamina B12 sérica",
+        "justificacion": "Valor en límite inferior a los 3 meses, normalizado a los 6 meses con suplementación. Confirmar mantenimiento en mes 12. Deficiencia de B12 es complicación frecuente del bypass.",
+        "prioridad": "URGENTE",
+        "mes_protocolo": "12"
+      },
+      {
+        "estudio": "Perfil lipídico completo (colesterol total, LDL, HDL, triglicéridos)",
+        "justificacion": "LDL levemente elevado en mes 6. Es necesario evaluar la respuesta actual al tratamiento con estatina para determinar si se requiere ajuste.",
+        "prioridad": "URGENTE",
+        "mes_protocolo": "12"
+      },
+      {
+        "estudio": "Evaluación nutricional por nutricionista",
+        "justificacion": "Evaluación anual obligatoria según protocolo. En el mes 12 se define el plan nutricional para la fase de mantenimiento del segundo año postoperatorio.",
+        "prioridad": "URGENTE",
+        "mes_protocolo": "12"
+      },
+      {
+        "estudio": "25-OH Vitamina D",
+        "justificacion": "Deficiencia documentada en mes 3, se inició suplementación. Verificar normalización y eficacia de la dosis actual.",
+        "prioridad": "RECOMENDADO",
+        "mes_protocolo": "12"
+      },
+      {
+        "estudio": "HbA1c de control",
+        "justificacion": "El paciente tenía DM2 antes de la cirugía. Aunque está en remisión clínica documentada, es recomendable confirmar el estado metabólico al año con HbA1c.",
+        "prioridad": "RECOMENDADO",
+        "mes_protocolo": "12"
+      }
+    ],
+    "logros_destacables": [
+      "Remisión de DM2, HTA y apnea del sueño — tres comorbilidades mayores resueltas al año de cirugía",
+      "PEPP de 72.8% al mes 12, por encima del objetivo mínimo del 50% y dentro del rango esperado para bypass",
+      "Adherencia completa a controles clínicos en todos los hitos del primer año",
+      "Normalización de vitamina B12 tras inicio de suplementación"
+    ],
+    "confidence_score": 0.88,
+    "limitaciones_analisis": [
+      "Los valores exactos de laboratorio no están disponibles en el sistema; el análisis se basa en clasificaciones (NORMAL/ALTERADO) reportadas en eventos clínicos",
+      "No hay información sobre actividad física objetiva (acelerómetro o autoreporte estructurado) para evaluar el componente de ejercicio del programa"
+    ]
+  }
+}

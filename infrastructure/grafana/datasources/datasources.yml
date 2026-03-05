@@ -1,0 +1,85 @@
+# =============================================================================
+# GRAFANA — Provisioning de Datasources
+# Plataforma Bariátrica — Observabilidad
+# =============================================================================
+# Este archivo se monta en /etc/grafana/provisioning/datasources/
+# Grafana carga automáticamente los datasources al iniciar.
+# allowUiUpdates: false evita que cambios manuales en UI sobreescriban esto.
+
+apiVersion: 1
+
+# No eliminar datasources que ya no estén en este archivo
+# (por seguridad, para no borrar datasources creados manualmente)
+deleteDatasources: []
+
+datasources:
+
+  # ---------------------------------------------------------------------------
+  # PROMETHEUS — Métricas del stack
+  # Datasource principal para todos los dashboards de métricas
+  # ---------------------------------------------------------------------------
+  - name: Prometheus
+    type: prometheus
+    access: proxy                    # Grafana hace el proxy — el browser no necesita acceso directo a Prometheus
+    uid: 'prometheus-bariatrica'     # UID fijo para referencias entre dashboards
+    url: 'http://prometheus:9090'
+    isDefault: true                  # Datasource por defecto para nuevos paneles
+    jsonData:
+      # Intervalo de scraping de Prometheus (debe coincidir con scrape_interval global)
+      scrapeInterval: '15s'
+      # Timeout de queries HTTP a Prometheus
+      queryTimeout: '60s'
+      # Habilitar alertas de Prometheus gestionadas desde Grafana
+      manageAlerts: false            # Alertas gestionadas en Prometheus/Alertmanager, no en Grafana
+      # Habilitar ejemplar (tracing links desde métricas)
+      exemplarTraceIdDestinations:
+        - name: traceID
+          datasourceUid: 'tempo-bariatrica'
+          urlDisplayLabel: 'Ver en Tempo'
+      # HTTP method para queries — POST soporta queries más largas
+      httpMethod: 'POST'
+      # Incrementar timeout para queries de largo rango (dashboards históricos)
+      timeInterval: '15s'
+    editable: false                  # Solo editable por código, no por UI
+
+  # ---------------------------------------------------------------------------
+  # LOKI — Logs centralizados
+  # Para correlacionar métricas con logs en el mismo dashboard
+  # ---------------------------------------------------------------------------
+  - name: Loki
+    type: loki
+    access: proxy
+    uid: 'loki-bariatrica'           # UID fijo para referencias
+    url: 'http://loki:3100'
+    isDefault: false
+    jsonData:
+      # Derivar campos de logs hacia traces (si se implementa Tempo en futuro)
+      derivedFields:
+        # Extraer traceId del log JSON de Spring Boot y crear link a búsqueda de logs
+        - matcherRegex: '"traceId":"([a-f0-9]+)"'
+          name: 'TraceID'
+          url: 'https://grafana.bariatrica.local/explore?orgId=1&left={"datasource":"loki-bariatrica","queries":[{"expr":"{job=\"bariatric-api\"} |= \"${__value.raw}\""}]}'
+          urlDisplayLabel: 'Ver logs del trace'
+        # Extraer tenantId para filtrar por tenant en el explore
+        - matcherRegex: '"tenantId":"([^"]+)"'
+          name: 'TenantID'
+          url: ''
+      # Timeout para queries de Loki
+      timeout: 60
+      # Máximo de líneas a retornar en Explore
+      maxLines: 1000
+    editable: false
+
+  # ---------------------------------------------------------------------------
+  # ALERTMANAGER — Para ver estado de alertas desde Grafana
+  # Permite correlacionar dashboards con alertas activas
+  # ---------------------------------------------------------------------------
+  - name: Alertmanager
+    type: alertmanager
+    access: proxy
+    uid: 'alertmanager-bariatrica'
+    url: 'http://alertmanager:9093'
+    jsonData:
+      implementation: 'prometheus'
+      handleGrafanaManagedAlerts: false
+    editable: false

@@ -1,0 +1,257 @@
+spring:
+  application:
+    name: bariatric-platform
+
+  profiles:
+    active: dev
+
+  # ===== MULTIPART FILE UPLOAD =====
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: 50MB
+      max-request-size: 55MB
+
+  # ===== DATASOURCE =====
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/bariatric_db}
+    username: ${DATABASE_USER:bariatric_user}
+    password: ${DATABASE_PASSWORD:changeme}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      pool-name: BariatricHikariPool
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      connection-test-query: SELECT 1
+
+  # ===== JPA / HIBERNATE =====
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: false
+        default_schema: public
+        jdbc:
+          time_zone: UTC
+          batch_size: 25
+        order_inserts: true
+        order_updates: true
+
+  # ===== FLYWAY =====
+  # IMPORTANT: Flyway must run as bariatric_admin (DDL owner) — NOT as bariatric_app.
+  # bariatric_app only has DML (SELECT/INSERT/UPDATE/DELETE) privileges.
+  # ALTER TABLE and CREATE TABLE require ownership — only bariatric_admin has it.
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+    out-of-order: false
+    validate-on-migrate: true
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/bariatric_db}
+    user: ${DATABASE_ADMIN_USER:bariatric_admin}
+    password: ${DATABASE_ADMIN_PASSWORD:dev_admin_pass_2026}
+
+  # ===== REDIS =====
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL:false}
+      lettuce:
+        pool:
+          max-active: 20
+          max-idle: 10
+          min-idle: 5
+          max-wait: 2000ms
+
+  # ===== EMAIL (Optional SMTP) =====
+  # Uncomment and configure when SMTP is available.
+  # Without this section, JavaMailSender is NOT created and email delivery is silently skipped.
+  # mail:
+  #   host: ${MAIL_HOST:smtp.example.com}
+  #   port: ${MAIL_PORT:587}
+  #   username: ${MAIL_USER:}
+  #   password: ${MAIL_PASS:}
+  #   from: ${MAIL_FROM:noreply@bariatric-platform.com}
+  mail:
+    from: ${MAIL_FROM:noreply@bariatric-platform.com}
+
+  # ===== JACKSON =====
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: false
+    default-property-inclusion: non_null
+
+# ===== JWT CONFIGURATION =====
+# SECURITY: Keys must be injected via environment variables or secrets manager
+# NEVER commit real keys to source control
+jwt:
+  private-key: ${JWT_PRIVATE_KEY:REPLACE_WITH_REAL_KEY_IN_PROD}
+  public-key: ${JWT_PUBLIC_KEY:REPLACE_WITH_REAL_KEY_IN_PROD}
+  issuer: ${JWT_ISSUER:bariatric-platform}
+
+# ===== OLLAMA (Llama 3) CONFIGURATION =====
+# SECURITY: Ollama runs on localhost only — no PHI ever sent over external network
+# COMPLIANCE: HIPAA §164.312(e)(1) - Transmission security: local inference only
+bariatric:
+  # ===== CLINICAL RULES (IFSO 2022 — parametrizable thresholds) =====
+  # These values follow IFSO 2022 guidelines. Adjust only with clinical team approval.
+  clinical:
+    rules:
+      bmi-absolute-indication: 40.0        # BMI >= 40: no comorbidities required
+      bmi-borderline-with-comorbidity: 35.0 # BMI 35-40 + qualifying comorbidity
+      bmi-metabolic-exception: 30.0         # BMI 30-35 + T2DM (metabolic surgery only)
+      min-age-years: 18                     # Minimum age for bariatric candidacy
+      elevated-risk-age-threshold: 65       # Age above which enhanced risk assessment is flagged
+  uploads:
+    photos-base-path: ${BARIATRIC_PHOTOS_PATH:/tmp/bariatric-uploads/photos}
+    attachments-base-path: ${BARIATRIC_ATTACHMENTS_PATH:/tmp/bariatric-uploads/attachments}
+  ollama:
+    base-url: ${OLLAMA_URL:http://localhost:11434}
+    model: ${OLLAMA_MODEL:llama3:8b-instruct-q4_K_M}
+    # read-timeout-ms: tiempo máximo de espera por respuesta de Ollama.
+    # En CPU sin GPU, Llama3 puede tardar 60-120s. Con GPU: 5-15s.
+    read-timeout-ms: ${OLLAMA_READ_TIMEOUT_MS:120000}
+    connect-timeout-ms: 5000
+    temperature: ${OLLAMA_TEMPERATURE:0.1}
+    enabled: ${OLLAMA_ENABLED:false}
+
+# ===== RESILIENCE4J (Circuit Breakers) =====
+resilience4j:
+  circuitbreaker:
+    instances:
+      ollama:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 60s
+        permittedNumberOfCallsInHalfOpenState: 3
+        minimumNumberOfCalls: 5
+        # slowCallDurationThreshold: en CPU sin GPU, Ollama tarda ~60-120s.
+        # Usar 90s para no abrir el circuit breaker en inferencia normal.
+        slowCallDurationThreshold: 90s
+        slowCallRateThreshold: 80
+        recordExceptions:
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.RestClientException
+          - java.util.concurrent.TimeoutException
+          - java.net.ConnectException
+  timelimiter:
+    instances:
+      ollama:
+        # OllamaAdapter no usa @TimeLimiter, pero si se activa en el futuro:
+        # usar 110s para dar margen antes del read-timeout-ms (120s).
+        timeoutDuration: 110s
+        cancelRunningFuture: true
+
+# ===== ACTUATOR / OBSERVABILITY =====
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, prometheus, info, metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+      show-components: when_authorized
+    prometheus:
+      enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+      environment: ${spring.profiles.active}
+    export:
+      prometheus:
+        enabled: true
+  tracing:
+    sampling:
+      probability: 1.0
+
+# ===== SCHEDULING =====
+spring.task.scheduling:
+  pool:
+    size: 4
+
+# ===== LOGGING =====
+logging:
+  level:
+    root: INFO
+    com.bariatric.platform: INFO
+    org.springframework.security: WARN
+    org.hibernate.SQL: WARN
+    org.flywaydb: INFO
+
+---
+# ===== DEVELOPMENT PROFILE =====
+spring:
+  config:
+    activate:
+      on-profile: dev
+
+  jpa:
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: false
+
+logging:
+  level:
+    com.bariatric.platform: DEBUG
+    org.springframework.security: DEBUG
+    org.hibernate.SQL: DEBUG
+    org.hibernate.type.descriptor.sql: TRACE
+
+---
+# ===== PRODUCTION PROFILE =====
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+  datasource:
+    hikari:
+      maximum-pool-size: 50
+      minimum-idle: 10
+
+  jpa:
+    show-sql: false
+
+  data:
+    redis:
+      ssl:
+        enabled: true
+
+logging:
+  level:
+    root: WARN
+    com.bariatric.platform: INFO
+    org.springframework.security: WARN
+  # JSON structured logging in production — required for SIEM/ELK ingestion
+  # COMPLIANCE: HIPAA §164.312(b) - Audit controls: structured log format for correlation
+  config: classpath:logback-spring.xml
+
+bariatric:
+  ollama:
+    enabled: ${OLLAMA_ENABLED:true}
+    base-url: ${OLLAMA_URL:http://localhost:11434}
+    model: ${OLLAMA_MODEL:llama3:8b-instruct-q4_K_M}
+    read-timeout-ms: ${OLLAMA_READ_TIMEOUT_MS:120000}
+    connect-timeout-ms: 5000

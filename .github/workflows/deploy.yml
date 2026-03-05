@@ -1,0 +1,678 @@
+# =============================================================================
+# GITHUB ACTIONS — CI/CD Pipeline Completo
+# Plataforma Bariátrica — SLA 99.9%
+# =============================================================================
+# Flujo:
+#   push a develop  → build + test + scan + deploy a staging (automático)
+#   push a main     → build + test + scan + deploy a prod (requiere aprobación manual)
+#
+# Jobs:
+#   1. build-and-test     → Compilar y ejecutar tests
+#   2. security-scan      → Trivy + OWASP dependency check + Gitleaks
+#   3. build-docker       → Construir y pushear imagen a ghcr.io
+#   4. deploy-staging     → Deploy automático a staging
+#   5. deploy-prod        → Deploy a producción (con aprobación manual)
+#   6. rollback           → Revertir si deploy-prod falla
+#
+# Secrets requeridos (configurar en GitHub repo settings):
+#   STAGING_SSH_HOST, STAGING_SSH_USER, STAGING_SSH_KEY
+#   PROD_SSH_HOST, PROD_SSH_USER, PROD_SSH_KEY
+#   SLACK_WEBHOOK_URL
+#   SONAR_TOKEN (opcional, para análisis de calidad)
+# =============================================================================
+
+name: 'CI/CD — Plataforma Bariatrica'
+
+on:
+  push:
+    branches:
+      - main        # Dispara deploy a producción (con aprobación)
+      - develop     # Dispara deploy a staging (automático)
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    branches:
+      - main
+      - develop
+    types: [opened, synchronize, reopened]
+
+# Cancelar workflows anteriores del mismo branch para ahorrar minutos
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+
+# =============================================================================
+# VARIABLES DE ENTORNO GLOBALES
+# =============================================================================
+env:
+  REGISTRY: 'ghcr.io'
+  IMAGE_NAME: '${{ github.repository_owner }}/bariatric-api'
+  JAVA_VERSION: '21'
+  # Timeout de health check post-deploy (segundos)
+  HEALTH_CHECK_TIMEOUT: '300'
+
+# =============================================================================
+# JOB 1: BUILD AND TEST
+# =============================================================================
+jobs:
+  build-and-test:
+    name: 'Build y Tests'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+
+    # Service containers para tests de integración
+    services:
+      postgres:
+        image: postgres:16.6-alpine
+        env:
+          POSTGRES_DB: bariatrica_test
+          POSTGRES_USER: bariatrica
+          POSTGRES_PASSWORD: test_password_ci
+        options: >-
+          --health-cmd="pg_isready -U bariatrica"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+        ports:
+          - 5432:5432
+
+      redis:
+        image: redis:7.4.2-alpine
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: 'Checkout del repositorio'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # Historial completo para análisis de calidad
+
+      - name: 'Configurar Java 21 (Temurin)'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '${{ env.JAVA_VERSION }}'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: 'Cache de dependencias Maven'
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: '${{ runner.os }}-maven-${{ hashFiles("**/pom.xml") }}'
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: 'Build Maven (sin tests — solo compilación)'
+        working-directory: backend
+        run: mvn -B compile --no-transfer-progress
+
+      - name: 'Ejecutar tests unitarios'
+        working-directory: backend
+        env:
+          SPRING_PROFILES_ACTIVE: test
+          SPRING_DATASOURCE_URL: 'jdbc:postgresql://localhost:5432/bariatrica_test'
+          SPRING_DATASOURCE_USERNAME: bariatrica
+          SPRING_DATASOURCE_PASSWORD: test_password_ci
+          SPRING_REDIS_HOST: localhost
+          SPRING_REDIS_PORT: '6379'
+          # JWT secret para tests — no es un secret real
+          JWT_SECRET: 'test-secret-key-at-least-64-characters-long-for-hs512-algorithm-testing'
+        run: |
+          mvn -B test \
+            --no-transfer-progress \
+            -Dspring.profiles.active=test \
+            -Dmaven.test.failure.ignore=false
+
+      - name: 'Ejecutar tests de integración'
+        working-directory: backend
+        env:
+          SPRING_PROFILES_ACTIVE: test
+          SPRING_DATASOURCE_URL: 'jdbc:postgresql://localhost:5432/bariatrica_test'
+          SPRING_DATASOURCE_USERNAME: bariatrica
+          SPRING_DATASOURCE_PASSWORD: test_password_ci
+          SPRING_REDIS_HOST: localhost
+          JWT_SECRET: 'test-secret-key-at-least-64-characters-long-for-hs512-algorithm-testing'
+        run: |
+          mvn -B verify \
+            --no-transfer-progress \
+            -Dspring.profiles.active=test \
+            -DskipUnitTests=true
+
+      - name: 'Generar reporte de cobertura JaCoCo'
+        working-directory: backend
+        run: mvn -B jacoco:report --no-transfer-progress
+        if: always()
+
+      - name: 'Subir resultados de tests'
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 'test-results-${{ github.sha }}'
+          path: |
+            backend/target/surefire-reports/
+            backend/target/failsafe-reports/
+            backend/target/site/jacoco/
+          retention-days: 30
+
+      - name: 'Publicar resultados de tests en PR'
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: github.event_name == 'pull_request' && always()
+        with:
+          files: 'backend/target/surefire-reports/**/*.xml'
+
+      - name: 'Build Maven final (package sin tests)'
+        working-directory: backend
+        run: |
+          mvn -B package \
+            --no-transfer-progress \
+            -DskipTests=true
+
+      - name: 'Subir JAR como artefacto'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'bariatric-api-jar-${{ github.sha }}'
+          path: backend/target/*.jar
+          retention-days: 7
+
+  # =============================================================================
+  # JOB 2: SECURITY SCAN
+  # Depende de build-and-test para tener el JAR disponible
+  # =============================================================================
+  security-scan:
+    name: 'Escaneo de Seguridad'
+    runs-on: ubuntu-22.04
+    needs: build-and-test
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write    # Para subir resultados SARIF a GitHub Security
+
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------------------------------
+      # GITLEAKS — Detectar secretos hardcodeados en el código
+      # OWASP A02: Cryptographic Failures — prevenir API keys, passwords en repo
+      # -----------------------------------------------------------------------
+      - name: 'Gitleaks — Detectar secretos en código'
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          GITLEAKS_LICENSE: '${{ secrets.GITLEAKS_LICENSE }}'  # Opcional para repos privados
+        with:
+          config-path: '.gitleaks.toml'
+
+      # -----------------------------------------------------------------------
+      # OWASP DEPENDENCY CHECK — CVEs en dependencias Maven
+      # -----------------------------------------------------------------------
+      - name: 'Configurar Java 21'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '${{ env.JAVA_VERSION }}'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: 'Cache OWASP NVD Database'
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/owasp/dependency-check-data
+          key: 'owasp-nvd-${{ github.run_number }}'
+          restore-keys: |
+            owasp-nvd-
+
+      - name: 'OWASP Dependency Check'
+        working-directory: backend
+        run: |
+          mvn -B org.owasp:dependency-check-maven:check \
+            --no-transfer-progress \
+            -DfailBuildOnCVSS=9 \
+            -DsuppressionFile=../.owasp-suppressions.xml \
+            -Dformat=SARIF \
+            -DoutputDirectory=target/dependency-check
+        continue-on-error: true   # No fallar CI por CVSS < 9, solo reportar
+
+      - name: 'Subir reporte OWASP'
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 'owasp-report-${{ github.sha }}'
+          path: backend/target/dependency-check/
+          retention-days: 30
+
+      # -----------------------------------------------------------------------
+      # TRIVY — Escaneo de imagen Docker (vulnerabilidades OS y libs)
+      # Requiere construir la imagen primero
+      # -----------------------------------------------------------------------
+      - name: 'Descargar JAR del job anterior'
+        uses: actions/download-artifact@v4
+        with:
+          name: 'bariatric-api-jar-${{ github.sha }}'
+          path: backend/target/
+
+      - name: 'Construir imagen Docker para escaneo'
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          push: false
+          tags: 'bariatric-api:scan-${{ github.sha }}'
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 'Trivy — Escaneo de vulnerabilidades CRITICAL/HIGH'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'bariatric-api:scan-${{ github.sha }}'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          # Fallar el build solo en vulnerabilidades CRITICAL con fix disponible
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+
+      - name: 'Subir resultados Trivy a GitHub Security'
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: 'trivy-container'
+
+  # =============================================================================
+  # JOB 3: BUILD DOCKER IMAGE
+  # =============================================================================
+  build-docker:
+    name: 'Build y Push Imagen Docker'
+    runs-on: ubuntu-22.04
+    needs: security-scan
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write     # Para push a ghcr.io
+
+    outputs:
+      image-tag: '${{ steps.meta.outputs.tags }}'
+      image-digest: '${{ steps.build.outputs.digest }}'
+      short-sha: '${{ steps.vars.outputs.short_sha }}'
+
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+
+      - name: 'Descargar JAR'
+        uses: actions/download-artifact@v4
+        with:
+          name: 'bariatric-api-jar-${{ github.sha }}'
+          path: backend/target/
+
+      - name: 'Calcular short SHA'
+        id: vars
+        run: echo "short_sha=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+
+      - name: 'Configurar QEMU (multi-arch)'
+        uses: docker/setup-qemu-action@v3
+
+      - name: 'Configurar Docker Buildx'
+        uses: docker/setup-buildx-action@v3
+
+      - name: 'Login a GitHub Container Registry'
+        uses: docker/login-action@v3
+        with:
+          registry: '${{ env.REGISTRY }}'
+          username: '${{ github.actor }}'
+          password: '${{ secrets.GITHUB_TOKEN }}'
+
+      - name: 'Extraer metadata para Docker tags'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}'
+          tags: |
+            # Branch develop → tag "staging"
+            type=raw,value=staging,enable=${{ github.ref == 'refs/heads/develop' }}
+            # Branch main → tag "latest"
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            # Siempre → tag con SHA corto para trazabilidad
+            type=raw,value=${{ steps.vars.outputs.short_sha }}
+            # Siempre → SHA completo
+            type=sha,format=long
+
+      - name: 'Build y Push imagen multi-arch'
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          file: backend/Dockerfile
+          platforms: linux/amd64    # Solo amd64 para producción — simplificar build
+          push: true
+          tags: '${{ steps.meta.outputs.tags }}'
+          labels: '${{ steps.meta.outputs.labels }}'
+          # Cache entre builds para acelerar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Build args para inyectar metadata en la imagen
+          build-args: |
+            BUILD_VERSION=${{ steps.vars.outputs.short_sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            GIT_COMMIT=${{ github.sha }}
+
+      - name: 'Generar SBOM (Software Bill of Materials)'
+        uses: anchore/sbom-action@v0
+        with:
+          image: '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.short_sha }}'
+          format: 'spdx-json'
+          output-file: 'sbom.spdx.json'
+        continue-on-error: true    # SBOM es informativo, no debe fallar el pipeline
+
+      - name: 'Subir SBOM como artefacto'
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 'sbom-${{ github.sha }}'
+          path: sbom.spdx.json
+          retention-days: 90    # 90 días — compliance médico
+
+  # =============================================================================
+  # JOB 4: DEPLOY STAGING
+  # Automático en push a develop
+  # =============================================================================
+  deploy-staging:
+    name: 'Deploy a Staging'
+    runs-on: ubuntu-22.04
+    needs: build-docker
+    timeout-minutes: 15
+    # Solo ejecutar en push a develop (no en PRs)
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    environment:
+      name: staging
+      url: 'https://staging.bariatrica.local'
+
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+
+      - name: 'Configurar SSH para staging'
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: '${{ secrets.STAGING_SSH_KEY }}'
+
+      - name: 'Agregar host de staging a known_hosts'
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keyscan -H '${{ secrets.STAGING_SSH_HOST }}' >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: 'Deploy a staging via SSH'
+        env:
+          IMAGE_TAG: '${{ needs.build-docker.outputs.short-sha }}'
+          REGISTRY: '${{ env.REGISTRY }}'
+          IMAGE_NAME: '${{ env.IMAGE_NAME }}'
+        run: |
+          ssh '${{ secrets.STAGING_SSH_USER }}@${{ secrets.STAGING_SSH_HOST }}' << REMOTE_SCRIPT
+            set -euo pipefail
+            echo "=== Deploy a Staging: ${IMAGE_TAG} ==="
+
+            cd /opt/bariatrica
+
+            # Autenticar con el registry en el servidor staging
+            echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io \
+              -u '${{ github.actor }}' --password-stdin
+
+            # Actualizar imagen en .env
+            sed -i "s|BARIATRIC_API_IMAGE=.*|BARIATRIC_API_IMAGE=${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}|" \
+              infrastructure/.env 2>/dev/null || \
+              echo "BARIATRIC_API_IMAGE=${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" >> infrastructure/.env
+
+            # Pull imagen nueva
+            docker pull "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+            # Deploy con recreación forzada
+            docker compose -f infrastructure/docker-compose.yml \
+              up --no-deps --force-recreate -d bariatric-api
+
+            # Esperar health check
+            echo "Esperando que la instancia sea healthy..."
+            for i in \$(seq 1 30); do
+              status=\$(docker inspect --format='{{.State.Health.Status}}' bariatric-api 2>/dev/null || echo "unknown")
+              if [[ "\${status}" == "healthy" ]]; then
+                echo "Instancia healthy"
+                break
+              fi
+              echo "Estado: \${status} (\${i}/30)..."
+              sleep 10
+            done
+          REMOTE_SCRIPT
+
+      - name: 'Smoke tests en staging'
+        run: |
+          echo "Esperando 30s para warm-up de JVM..."
+          sleep 30
+
+          STAGING_URL="https://${{ secrets.STAGING_SSH_HOST }}"
+
+          # Test 1: Health check
+          health=$(curl -sfk --max-time 15 "${STAGING_URL}/actuator/health" \
+                   | jq -r '.status' 2>/dev/null || echo "FAIL")
+          if [[ "${health}" != "UP" ]]; then
+            echo "SMOKE TEST FALLIDO: Health = ${health}"
+            exit 1
+          fi
+          echo "Smoke test OK: Health = UP"
+
+          # Test 2: Endpoint clínico (debe responder 401)
+          status=$(curl -sfk --max-time 10 -o /dev/null -w "%{http_code}" \
+                   "${STAGING_URL}/api/v1/patients" 2>/dev/null || echo "000")
+          if [[ "${status}" != "401" && "${status}" != "403" ]]; then
+            echo "SMOKE TEST FALLIDO: Endpoint clínico respondió ${status}"
+            exit 1
+          fi
+          echo "Smoke test OK: Endpoint clínico = HTTP ${status}"
+
+      - name: 'Notificar deploy staging exitoso'
+        if: success()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "Deploy STAGING exitoso\nVersion: ${{ needs.build-docker.outputs.short-sha }}\nBranch: ${{ github.ref_name }}\nAutor: ${{ github.actor }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: '${{ secrets.SLACK_WEBHOOK_URL }}'
+          SLACK_WEBHOOK_TYPE: 'INCOMING_WEBHOOK'
+
+      - name: 'Notificar deploy staging fallido'
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "Deploy STAGING FALLIDO\nVersion: ${{ needs.build-docker.outputs.short-sha }}\nBranch: ${{ github.ref_name }}\nVer: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: '${{ secrets.SLACK_WEBHOOK_URL }}'
+          SLACK_WEBHOOK_TYPE: 'INCOMING_WEBHOOK'
+
+  # =============================================================================
+  # JOB 5: DEPLOY PRODUCCIÓN
+  # Requiere aprobación manual — environment protection rules en GitHub
+  # =============================================================================
+  deploy-prod:
+    name: 'Deploy a Produccion'
+    runs-on: ubuntu-22.04
+    needs: [build-docker, deploy-staging]
+    timeout-minutes: 20
+    # Solo ejecutar en push a main
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # Environment "production" requiere aprobación manual en GitHub Settings
+    environment:
+      name: production
+      url: 'https://bariatrica.local'
+
+    outputs:
+      deploy-success: '${{ steps.deploy-result.outputs.success }}'
+
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+
+      - name: 'Configurar SSH para producción'
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: '${{ secrets.PROD_SSH_KEY }}'
+
+      - name: 'Agregar host de producción a known_hosts'
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keyscan -H '${{ secrets.PROD_SSH_HOST }}' >> ~/.ssh/known_hosts 2>/dev/null
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: 'Deploy a producción con rolling update'
+        id: deploy-result
+        env:
+          IMAGE_TAG: '${{ needs.build-docker.outputs.short-sha }}'
+          REGISTRY: '${{ env.REGISTRY }}'
+          IMAGE_NAME: '${{ env.IMAGE_NAME }}'
+        run: |
+          ssh '${{ secrets.PROD_SSH_USER }}@${{ secrets.PROD_SSH_HOST }}' << REMOTE_SCRIPT
+            set -euo pipefail
+            echo "=== Deploy a PRODUCCION: ${IMAGE_TAG} ===" | tee -a /opt/bariatrica/logs/deploy/ci-deploy.log
+
+            cd /opt/bariatrica
+
+            # Autenticar con registry
+            echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io \
+              -u '${{ github.actor }}' --password-stdin
+
+            # Usar el script de deploy con todas las validaciones
+            export SLACK_WEBHOOK_URL='${{ secrets.SLACK_WEBHOOK_URL }}'
+            bash infrastructure/scripts/deploy.sh \
+              --service api \
+              --env prod \
+              --version ${IMAGE_TAG} \
+              --skip-backup    # Backup ya manejado por cron horario
+          REMOTE_SCRIPT
+
+          echo "success=true" >> "$GITHUB_OUTPUT"
+
+      - name: 'Verificar monitoreo post-deploy (5 minutos)'
+        run: |
+          echo "Monitoreando métricas de Prometheus por 5 minutos post-deploy..."
+          PROD_HOST="${{ secrets.PROD_SSH_HOST }}"
+
+          # Esperar 5 minutos observando métricas clave
+          for i in $(seq 1 30); do
+            sleep 10
+            echo "Verificación ${i}/30 (${i}0s de 300s)..."
+
+            # Verificar health via HTTPS
+            health=$(curl -sfk --max-time 10 "https://${PROD_HOST}/actuator/health" \
+                     | jq -r '.status' 2>/dev/null || echo "FAIL")
+
+            if [[ "${health}" != "UP" ]]; then
+              echo "ALERTA: API no healthy en verificación ${i} — health=${health}"
+              exit 1
+            fi
+          done
+
+          echo "5 minutos de monitoring OK — deploy estable"
+
+      - name: 'Notificar deploy producción exitoso'
+        if: success()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "Deploy PRODUCCION exitoso\nVersion: ${{ needs.build-docker.outputs.short-sha }}\nAprobado por: ${{ github.actor }}\n5 minutos de monitoring OK"
+            }
+        env:
+          SLACK_WEBHOOK_URL: '${{ secrets.SLACK_WEBHOOK_URL }}'
+          SLACK_WEBHOOK_TYPE: 'INCOMING_WEBHOOK'
+
+      - name: 'Notificar deploy producción fallido'
+        if: failure()
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "Deploy PRODUCCION FALLIDO\nVersion: ${{ needs.build-docker.outputs.short-sha }}\nIniciando rollback automatico\nVer: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: '${{ secrets.SLACK_WEBHOOK_URL }}'
+          SLACK_WEBHOOK_TYPE: 'INCOMING_WEBHOOK'
+
+  # =============================================================================
+  # JOB 6: ROLLBACK AUTOMÁTICO
+  # Se ejecuta si deploy-prod falla
+  # =============================================================================
+  rollback:
+    name: 'Rollback Automatico'
+    runs-on: ubuntu-22.04
+    needs: deploy-prod
+    timeout-minutes: 10
+    # Solo si deploy-prod falló Y estamos en main
+    if: |
+      failure() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push'
+
+    steps:
+      - name: 'Configurar SSH para producción'
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: '${{ secrets.PROD_SSH_KEY }}'
+
+      - name: 'Agregar known_hosts'
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keyscan -H '${{ secrets.PROD_SSH_HOST }}' >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: 'Ejecutar rollback a imagen anterior'
+        run: |
+          ssh '${{ secrets.PROD_SSH_USER }}@${{ secrets.PROD_SSH_HOST }}' << 'REMOTE_SCRIPT'
+            set -euo pipefail
+            echo "=== ROLLBACK AUTOMATICO ===" | tee -a /opt/bariatrica/logs/deploy/ci-rollback.log
+
+            cd /opt/bariatrica
+
+            # Obtener la imagen anterior (tag "previous" o último deploy estable)
+            # En el .env guardamos la imagen anterior antes de cada deploy
+            PREVIOUS_IMAGE=$(cat /opt/bariatrica/.previous-stable-image 2>/dev/null || echo "")
+
+            if [[ -z "${PREVIOUS_IMAGE}" ]]; then
+              echo "No hay imagen anterior guardada — usando latest del registry" | tee -a /opt/bariatrica/logs/deploy/ci-rollback.log
+              PREVIOUS_IMAGE="ghcr.io/${IMAGE_NAME:-bariatrica/bariatric-api}:latest"
+            fi
+
+            echo "Revirtiendo a: ${PREVIOUS_IMAGE}" | tee -a /opt/bariatrica/logs/deploy/ci-rollback.log
+
+            # Actualizar .env con imagen anterior
+            sed -i "s|BARIATRIC_API_IMAGE=.*|BARIATRIC_API_IMAGE=${PREVIOUS_IMAGE}|" \
+              infrastructure/.env
+
+            # Redeployar con imagen anterior
+            docker compose -f infrastructure/docker-compose.yml \
+              up --no-deps --force-recreate -d bariatric-api
+
+            echo "Rollback completado" | tee -a /opt/bariatrica/logs/deploy/ci-rollback.log
+          REMOTE_SCRIPT
+
+      - name: 'Notificar rollback completado'
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text": "ROLLBACK ejecutado en PRODUCCION\nDeploy ${{ needs.build-docker.outputs.short-sha }} fallido — revertido a version anterior\nEquipo: verificar estado del sistema manualmente\nLink: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: '${{ secrets.SLACK_WEBHOOK_URL }}'
+          SLACK_WEBHOOK_TYPE: 'INCOMING_WEBHOOK'

@@ -1,0 +1,224 @@
+{
+  "_descripcion": "Ejemplo completo de detección de riesgos postoperatorios Fase 2. Paciente BYPASS en MES_3 con múltiples deficiencias nutricionales y PEPP insuficiente. Decisión final: nivel_alerta ALTO.",
+  "_fecha_ejemplo": "2026-02-20",
+  "_pipeline": "PatientContextAnonymizer.anonymizeForPostOp → AiAuditService.recordPreInference → OllamaService → ClinicalAiService.parsePostOpRiskResponse → Reglas determinísticas postop",
+
+  "input_anonimizado": {
+    "_nota": "Datos postoperatorios anonimizados. Fechas convertidas a días transcurridos. Distancias a rangos.",
+    "token_paciente": "PACIENTE_D9F3A201",
+    "tipo_cirugia": "BYPASS",
+    "dias_desde_cirugia": 92,
+    "hito_actual": "MES_3",
+    "peso_inicial_kg": 125.0,
+    "peso_actual_kg": 104.0,
+    "talla_cm": 168.0,
+    "imc_actual": 36.9,
+    "imc_preoperatorio": 44.3,
+    "porcentaje_perdida_exceso_peso": 23.5,
+    "sintomas_reportados": [
+      "FATIGA_SEVERA",
+      "NAUSEAS"
+    ],
+    "laboratorio": {
+      "hemoglobina_gdl": 9.8,
+      "ferritina_ngml": 8.0,
+      "vitamina_b12_pgml": 185.0,
+      "vitamina_d_ngml": 18.0,
+      "albumina_gdl": 3.2,
+      "glucosa_mgdl": 94.0,
+      "hba1c_porcentaje": 5.4
+    },
+    "dias_ultimo_control": 28,
+    "porcentaje_cumplimiento_citas": 75.0,
+    "dias_sin_abrir_app": 12,
+    "patron_inasistencia": "OCASIONAL",
+    "tendencia_peso_ultimas_semanas": "ESTABLE",
+    "notas_clinicas_relevantes": "Refiere cansancio progresivo desde hace 3 semanas. Sigue suplementación prescrita según refiere.",
+    "anonymization_verified": true
+  },
+
+  "reglas_deterministas_previa_ia": [
+    {
+      "rule_id": "RULE_POSTOP_001",
+      "description": "Hemoglobina < 8.0 g/dL → CRITICO hard-stop",
+      "triggered": false,
+      "valor_evaluado": 9.8,
+      "resultado": "NO_APLICA — hemoglobina en 9.8, superior al umbral crítico de 8.0. Continúa a análisis IA."
+    },
+    {
+      "rule_id": "RULE_POSTOP_004",
+      "description": "PEPP < 25% en hito MES_3 → alerta ALTO obligatoria",
+      "triggered": true,
+      "valor_evaluado": 23.5,
+      "resultado": "APLICA — PEPP 23.5% menor a 25% en MES_3. Se agrega deterministic_override ALTO al resultado final."
+    }
+  ],
+
+  "request_ollama": {
+    "model": "llama3:8b-instruct",
+    "stream": false,
+    "system": "[SYSTEM PROMPT COMPLETO DE /ai/prompts/fase2/02_deteccion_riesgos.md]",
+    "prompt": "{\"token_paciente\":\"PACIENTE_D9F3A201\",\"tipo_cirugia\":\"BYPASS\",\"dias_desde_cirugia\":92,\"hito_actual\":\"MES_3\",\"peso_inicial_kg\":125.0,\"peso_actual_kg\":104.0,\"talla_cm\":168.0,\"imc_actual\":36.9,\"imc_preoperatorio\":44.3,\"porcentaje_perdida_exceso_peso\":23.5,\"sintomas_reportados\":[\"FATIGA_SEVERA\",\"NAUSEAS\"],\"laboratorio\":{\"hemoglobina_gdl\":9.8,\"ferritina_ngml\":8.0,\"vitamina_b12_pgml\":185.0,\"vitamina_d_ngml\":18.0,\"albumina_gdl\":3.2,\"glucosa_mgdl\":94.0,\"hba1c_porcentaje\":5.4},\"dias_ultimo_control\":28,\"porcentaje_cumplimiento_citas\":75.0,\"dias_sin_abrir_app\":12,\"patron_inasistencia\":\"OCASIONAL\",\"tendencia_peso_ultimas_semanas\":\"ESTABLE\",\"notas_clinicas_relevantes\":\"Refiere cansancio progresivo desde hace 3 semanas. Sigue suplementación prescrita según refiere.\",\"anonymization_verified\":true}",
+    "options": {
+      "temperature": 0.1,
+      "top_p": 0.9,
+      "num_predict": 1024,
+      "repeat_penalty": 1.1
+    },
+    "metadata": {
+      "session_token": "7f3c1e90-ab12-4c88-9f4d-55aa1234bc90",
+      "evaluation_type": "POSTOP_RISK_DETECTION",
+      "timestamp_utc": "2026-02-20T10:15:00Z",
+      "anonymization_verified": true,
+      "patient_token": "PACIENTE_D9F3A201",
+      "tenant_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "doctor_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      "prompt_hash": "c89de3a1f2b74e506781234d9e0abc123f456789abcdef0123456789abcdef01"
+    }
+  },
+
+  "respuesta_ollama_cruda": {
+    "_nota": "Texto crudo devuelto por Ollama. ClinicalAiService.parsePostOpRiskResponse() lo procesa.",
+    "raw_text": "{\"nivel_alerta\":\"ALTO\",\"alertas_detectadas\":[{\"tipo\":\"DEFICIENCIA_B12_POSTBYPASS\",\"descripcion\":\"Vitamina B12 de 185 pg/mL por debajo del umbral de 200 pg/mL en paciente con RYGB. La malabsorción de B12 es esperable sin suplementación adecuada en bypass gástrico.\",\"severidad\":\"ALTO\",\"accion_requerida\":\"Evaluar adherencia a suplementación de B12. Considerar ajuste a B12 sublingual o intramuscular mensual. Solicitar control de B12 a las 4 semanas.\",\"plazo\":\"48H\"},{\"tipo\":\"DEFICIENCIA_HIERRO_ANEMIA_MODERADA\",\"descripcion\":\"Ferritina 8.0 ng/mL indicativa de deficiencia de hierro. Hemoglobina 9.8 g/dL en rango de anemia moderada. La fatiga severa reportada es consistente con este cuadro anémico y ferropénico.\",\"severidad\":\"ALTO\",\"accion_requerida\":\"Indicar suplementación de hierro oral o evaluar hierro IV según tolerancia. Solicitar perfil de hierro completo (sideremia, transferrina, TIBC).\",\"plazo\":\"48H\"},{\"tipo\":\"VITAMINA_D_INSUFICIENTE\",\"descripcion\":\"Vitamina D 18.0 ng/mL por debajo del umbral de 20 ng/mL. Insuficiencia severa que puede contribuir a la fatiga reportada y aumenta el riesgo de osteopenia a largo plazo.\",\"severidad\":\"ALTO\",\"accion_requerida\":\"Ajustar dosis de vitamina D3 a dosis terapéutica (2000-4000 UI/día según tolerancia). Control en 8 semanas.\",\"plazo\":\"PROXIMA_CITA\"},{\"tipo\":\"PEPP_INSUFICIENTE_MES3\",\"descripcion\":\"Pérdida de exceso de peso del 23.5% en hito MES_3, por debajo del umbral mínimo esperado de 25% (RULE_POSTOP_004). La tendencia de peso estable en las últimas semanas sugiere estancamiento precoz.\",\"severidad\":\"ALTO\",\"accion_requerida\":\"Evaluación nutricional urgente. Revisar plan alimentario y adherencia. Considerar evaluación psicológica para factores conductuales.\",\"plazo\":\"48H\"}],\"tendencia_peso\":\"LENTA\",\"cumplimiento_hito\":false,\"recomendaciones_inmediatas\":[\"Contactar al paciente en menos de 48 horas para coordinar control nutricional y de laboratorio.\",\"Solicitar perfil de hierro completo y PTH si vitamina D baja persistente.\",\"Revisar y ajustar pauta de suplementación: B12 sublingual, hierro oral o IV, vitamina D3 terapéutica.\",\"Evaluar adherencia real a suplementación prescrita — posible causa de múltiples deficiencias simultáneas.\",\"Programar cita con nutricionista en menos de 1 semana por PEPP insuficiente en MES_3.\"],\"confidence_score\":0.87}",
+    "processing_time_ms": 5201,
+    "model_version": "llama3:8b-instruct-q4_K_M"
+  },
+
+  "respuesta_ollama_parseada": {
+    "nivel_alerta": "ALTO",
+    "alertas_detectadas": [
+      {
+        "tipo": "DEFICIENCIA_B12_POSTBYPASS",
+        "descripcion": "Vitamina B12 de 185 pg/mL por debajo del umbral de 200 pg/mL en paciente con RYGB. La malabsorción de B12 es esperable sin suplementación adecuada en bypass gástrico.",
+        "severidad": "ALTO",
+        "accion_requerida": "Evaluar adherencia a suplementación de B12. Considerar ajuste a B12 sublingual o intramuscular mensual. Solicitar control de B12 a las 4 semanas.",
+        "plazo": "48H"
+      },
+      {
+        "tipo": "DEFICIENCIA_HIERRO_ANEMIA_MODERADA",
+        "descripcion": "Ferritina 8.0 ng/mL indicativa de deficiencia de hierro. Hemoglobina 9.8 g/dL en rango de anemia moderada. La fatiga severa reportada es consistente con este cuadro anémico y ferropénico.",
+        "severidad": "ALTO",
+        "accion_requerida": "Indicar suplementación de hierro oral o evaluar hierro IV según tolerancia. Solicitar perfil de hierro completo (sideremia, transferrina, TIBC).",
+        "plazo": "48H"
+      },
+      {
+        "tipo": "VITAMINA_D_INSUFICIENTE",
+        "descripcion": "Vitamina D 18.0 ng/mL por debajo del umbral de 20 ng/mL. Insuficiencia severa que puede contribuir a la fatiga reportada y aumenta el riesgo de osteopenia a largo plazo.",
+        "severidad": "ALTO",
+        "accion_requerida": "Ajustar dosis de vitamina D3 a dosis terapéutica (2000-4000 UI/día). Control en 8 semanas.",
+        "plazo": "PROXIMA_CITA"
+      },
+      {
+        "tipo": "PEPP_INSUFICIENTE_MES3",
+        "descripcion": "Pérdida de exceso de peso del 23.5% en hito MES_3, por debajo del umbral mínimo esperado de 25% (RULE_POSTOP_004). La tendencia estable sugiere estancamiento precoz.",
+        "severidad": "ALTO",
+        "accion_requerida": "Evaluación nutricional urgente. Revisar plan alimentario y adherencia. Considerar evaluación psicológica para factores conductuales.",
+        "plazo": "48H"
+      }
+    ],
+    "tendencia_peso": "LENTA",
+    "cumplimiento_hito": false,
+    "recomendaciones_inmediatas": [
+      "Contactar al paciente en menos de 48 horas para coordinar control nutricional y de laboratorio.",
+      "Solicitar perfil de hierro completo y PTH si vitamina D baja persistente.",
+      "Revisar y ajustar pauta de suplementación: B12 sublingual, hierro oral o IV, vitamina D3 terapéutica.",
+      "Evaluar adherencia real a suplementación prescrita — posible causa de múltiples deficiencias simultáneas.",
+      "Programar cita con nutricionista en menos de 1 semana por PEPP insuficiente en MES_3."
+    ],
+    "confidence_score": 0.87
+  },
+
+  "decision_hibrida_final": {
+    "_nota": "El motor híbrido aplica RULE_POSTOP_004 como override determinístico sobre la respuesta de IA.",
+    "nivel_alerta_final": "ALTO",
+    "fuente_decision": "HIBRIDA_IA_MAS_OVERRIDES",
+    "confidence_score_final": 0.87,
+    "requires_human_review": true,
+    "deterministic_overrides": [
+      {
+        "rule_id": "RULE_POSTOP_004",
+        "description": "PEPP 23.5% < 25% en hito MES_3. Regla determinística confirma nivel ALTO. La alerta PEPP_INSUFICIENTE_MES3 generada por IA es válida y se mantiene.",
+        "effect": "CONFIRMED_ALTO_LEVEL"
+      }
+    ],
+    "alertas_totales": 4,
+    "alertas_criticas": 0,
+    "alertas_altas": 4,
+    "plazo_accion_urgente": "48H",
+    "timestamp_decision": "2026-02-20T10:15:05.201Z",
+    "model_version": "llama3:8b-instruct-q4_K_M",
+    "session_token": "7f3c1e90-ab12-4c88-9f4d-55aa1234bc90"
+  },
+
+  "reglas_aplicadas": [
+    {
+      "rule_id": "RULE_POSTOP_001",
+      "description": "Hemoglobina < 8.0 g/dL → alerta CRITICO hard-stop",
+      "triggered": false,
+      "valor_evaluado": "hemoglobina_gdl = 9.8",
+      "resultado": "NO_APLICA — por encima del umbral crítico"
+    },
+    {
+      "rule_id": "RULE_POSTOP_002",
+      "description": "Albúmina < 2.5 g/dL → alerta CRITICO",
+      "triggered": false,
+      "valor_evaluado": "albumina_gdl = 3.2",
+      "resultado": "NO_APLICA"
+    },
+    {
+      "rule_id": "RULE_POSTOP_003",
+      "description": "Fiebre en primeros 30 días postcirugía → CRITICO",
+      "triggered": false,
+      "valor_evaluado": "sintomas_reportados no incluye FIEBRE",
+      "resultado": "NO_APLICA"
+    },
+    {
+      "rule_id": "RULE_POSTOP_004",
+      "description": "PEPP < 25% en hito MES_3 → alerta ALTO obligatoria",
+      "triggered": true,
+      "valor_evaluado": "porcentaje_perdida_exceso_peso = 23.5%",
+      "resultado": "APLICA — override determinístico confirma nivel ALTO"
+    },
+    {
+      "rule_id": "RULE_POSTOP_005",
+      "description": "Hemoglobina 8.0-10.0 → alerta ALTO (anemia moderada)",
+      "triggered": true,
+      "valor_evaluado": "hemoglobina_gdl = 9.8",
+      "resultado": "APLICA — confirmado también por IA en alerta DEFICIENCIA_HIERRO_ANEMIA_MODERADA"
+    },
+    {
+      "rule_id": "RULE_CONFIDENCE_001",
+      "description": "confidence_score < 0.6 → escalar a revisión humana automática",
+      "triggered": false,
+      "valor_evaluado": "confidence_score = 0.87",
+      "resultado": "NO_APLICA — confianza adecuada"
+    }
+  ],
+
+  "audit_trail": {
+    "pre_inference_log": "AI_INFERENCE_START auditId=7f3c1e90... patientToken=PACIENTE_D9F3A201 classification=POSTOP_RISK_DETECTION model=llama3:8b-instruct promptHash=c89de3... requestTime=2026-02-20T10:15:00Z",
+    "post_inference_log": "AI_INFERENCE_COMPLETE auditId=7f3c1e90... patientToken=PACIENTE_D9F3A201 confidence=0.870 durationMs=5201 outputHash=d4f7a2... recommendationId=...",
+    "reviewed_by_doctor": false,
+    "_nota_compliance": "Las alertas de nivel ALTO con plazo 48H deben ser revisadas por el médico antes de contactar al paciente."
+  },
+
+  "ejemplo_fallback": {
+    "_descripcion": "Ejemplo de cómo se vería la respuesta si Ollama no estuviera disponible",
+    "decision_hibrida_final_fallback": {
+      "nivel_alerta_final": "BAJO",
+      "fuente_decision": "DETERMINISTICA_PURA",
+      "confidence_score_final": 0.0,
+      "requires_human_review": true,
+      "deterministic_overrides": [
+        {
+          "rule_id": "RULE_POSTOP_004",
+          "description": "PEPP 23.5% < 25% en hito MES_3. Regla determinística detecta alerta ALTO sin apoyo de IA.",
+          "effect": "CHANGED_TO_ALTO"
+        }
+      ],
+      "fallback_applied": true,
+      "fallback_reason": "Ollama service unavailable — circuit breaker OPEN",
+      "_nota": "Con fallback, el nivel_alerta es promovido a ALTO por RULE_POSTOP_004 aunque la IA no estuvo disponible. Las reglas determinísticas garantizan que los umbrales críticos siempre se detectan."
+    }
+  }
+}
